@@ -1,0 +1,304 @@
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def to_bash_path(path: Path) -> str:
+    raw = str(path.resolve())
+    if len(raw) >= 2 and raw[1] == ":":
+        drive = raw[0].lower()
+        rest = raw[2:].replace("\\", "/")
+        return f"/mnt/{drive}{rest}"
+    return raw.replace("\\", "/")
+
+
+def run_bash(script: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    prefix = ""
+    if env:
+        exports = " ".join(f'{k}="{v}"' for k, v in env.items())
+        prefix = f"export {exports}\n"
+    proc = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", prefix + script],
+        capture_output=True,
+    )
+    return subprocess.CompletedProcess(
+        proc.args,
+        proc.returncode,
+        proc.stdout.decode("utf-8", errors="replace"),
+        proc.stderr.decode("utf-8", errors="replace"),
+    )
+
+
+def ensure_test_jq(fake_bin: Path) -> None:
+    """Provide a minimal python3-backed jq shim in PATH only when WSL lacks jq."""
+    probe = run_bash("command -v jq >/dev/null 2>&1")
+    if probe.returncode == 0:
+        return
+    jq_shim = fake_bin / "jq"
+    jq_shim.write_text(
+        """#!/usr/bin/env python3
+import json
+import sys
+
+args = sys.argv[1:]
+raw = False
+exit_status = False
+str_vars = {}
+json_vars = {}
+pos = []
+i = 0
+while i < len(args):
+    a = args[i]
+    if a in ("-r", "-c", "-S"):
+        if a == "-r":
+            raw = True
+        i += 1
+    elif a == "-e":
+        exit_status = True
+        i += 1
+    elif a == "--arg":
+        str_vars[args[i + 1]] = args[i + 2]
+        i += 3
+    elif a == "--argjson":
+        json_vars[args[i + 1]] = json.loads(args[i + 2])
+        i += 3
+    else:
+        pos.append(a)
+        i += 1
+
+expr = pos[0]
+data = json.loads(open(pos[1], encoding="utf-8").read()) if len(pos) > 1 else None
+
+if expr == '.sysctl.managed_file = $mf | .sysctl.keys[$k] = {original: $orig, applied: $app}':
+    data.setdefault("sysctl", {"managed_file": None, "keys": {}})
+    data["sysctl"]["managed_file"] = str_vars["mf"]
+    data["sysctl"].setdefault("keys", {})[str_vars["k"]] = {
+        "original": str_vars["orig"],
+        "applied": str_vars["app"],
+    }
+    print(json.dumps(data))
+elif expr == 'del(.sysctl.keys[$k])':
+    data.get("sysctl", {}).get("keys", {}).pop(str_vars["k"], None)
+    print(json.dumps(data))
+elif expr == '.sysctl.managed_file = null':
+    data.setdefault("sysctl", {})["managed_file"] = None
+    print(json.dumps(data))
+elif expr == '.sysctl.keys[$k].applied // empty':
+    v = data.get("sysctl", {}).get("keys", {}).get(str_vars["k"], {}).get("applied")
+    if v:
+        print(v)
+elif expr == '.sysctl.keys[$k].original // empty':
+    v = data.get("sysctl", {}).get("keys", {}).get(str_vars["k"], {}).get("original")
+    if v:
+        print(v)
+elif expr == '.sysctl.keys // {} | keys[]':
+    for k in data.get("sysctl", {}).get("keys", {}).keys():
+        print(k)
+elif expr == '.sysctl.keys | length > 0':
+    ok = len(data.get("sysctl", {}).get("keys", {})) > 0
+    print("true" if ok else "false")
+    if exit_status and not ok:
+        sys.exit(1)
+elif expr == '.ufw_rules[]? // empty':
+    for r in data.get("ufw_rules", []):
+        print(r)
+elif expr == '.accounts_created[]? // empty':
+    for r in data.get("accounts_created", []):
+        print(r)
+elif expr == '.groups_created[]? // empty':
+    for r in data.get("groups_created", []):
+        print(r)
+elif expr == '.cores[$k].ownership // empty':
+    v = (data.get("cores", {}).get(str_vars["k"]) or {}).get("ownership")
+    if v:
+        print(v)
+elif expr == '.cores[$k].bin // empty':
+    v = (data.get("cores", {}).get(str_vars["k"]) or {}).get("bin")
+    if v:
+        print(v)
+elif expr == '.cores[$k].asset_dir // empty':
+    v = (data.get("cores", {}).get(str_vars["k"]) or {}).get("asset_dir")
+    if v:
+        print(v)
+else:
+    raise SystemExit(f"Unsupported test jq expr: {expr}")
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+class HostSafetyTests(unittest.TestCase):
+    def test_release_workflow_injects_public_key_before_bundling(self):
+        yml = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        prep_idx = yml.index("prepare-installer.py --template scripts/upgrade.sh")
+        tar_idx = yml.index("tar -czf dist/vps-sub-meter-bundle.tar.gz")
+        manifest_idx = yml.index("bash scripts/generate-manifest.sh")
+        self.assertLess(prep_idx, tar_idx)
+        self.assertLess(tar_idx, manifest_idx)
+
+    def test_upgrade_without_release_aborts_without_cargo_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir(parents=True)
+            marker = root / "cargo-ran"
+            (fake_bin / "cargo").write_text(
+                f"#!/usr/bin/env bash\ntouch '{to_bash_path(marker)}'\nexit 99\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (fake_bin / "curl").write_text(
+                "#!/usr/bin/env bash\nexit 22\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            upgrade_sh = to_bash_path(REPO_ROOT / "scripts/upgrade.sh")
+            res = run_bash(
+                f"""
+                chmod +x '{to_bash_path(fake_bin)}/cargo' '{to_bash_path(fake_bin)}/curl'
+                export PATH='{to_bash_path(fake_bin)}':"$PATH"
+                bash '{upgrade_sh}' --check >/dev/null 2>&1 || true
+                ! grep -q 'FROM_SOURCE=1' <(sed -n '/Default upgrade MUST use/,/^fi$/p' '{upgrade_sh}')
+                """,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(marker.exists())
+
+    def test_net_sh_selective_sysctl_tune_and_safe_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            sysctl_dir = root / "fake_sysctl"
+            fake_bin.mkdir(parents=True)
+            sysctl_dir.mkdir(parents=True)
+            ensure_test_jq(fake_bin)
+
+            (sysctl_dir / "net.core.default_qdisc").write_text("pfifo_fast\n", encoding="utf-8", newline="\n")
+            (sysctl_dir / "net.ipv4.tcp_congestion_control").write_text("cubic\n", encoding="utf-8", newline="\n")
+            (sysctl_dir / "net.core.rmem_max").write_text("212992\n", encoding="utf-8", newline="\n")
+
+            sysctl_dir_b = to_bash_path(sysctl_dir)
+            (fake_bin / "sysctl").write_text(
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+dir="{sysctl_dir_b}"
+if [[ "${{1:-}}" == "-n" ]]; then
+  cat "${{dir}}/$2" 2>/dev/null || echo ""
+elif [[ "${{1:-}}" == "-w" ]]; then
+  kv="$2"
+  k="${{kv%%=*}}"
+  v="${{kv#*=}}"
+  printf '%s\\n' "$v" > "${{dir}}/$k"
+fi
+""",
+                encoding="utf-8",
+                newline="\n",
+            )
+
+            net_sh = to_bash_path(REPO_ROOT / "scripts/net.sh")
+            root_b = to_bash_path(root)
+            res = run_bash(
+                f"""
+                chmod +x '{to_bash_path(fake_bin)}'/*
+                export PATH='{to_bash_path(fake_bin)}':"$PATH"
+                export VSM_ROOT='{root_b}'
+                bash '{net_sh}' tune-sysctl --keys net.core.default_qdisc,net.ipv4.tcp_congestion_control
+                """,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((sysctl_dir / "net.core.default_qdisc").read_text().strip(), "fq")
+            self.assertEqual((sysctl_dir / "net.ipv4.tcp_congestion_control").read_text().strip(), "bbr")
+            self.assertEqual((sysctl_dir / "net.core.rmem_max").read_text().strip(), "212992")
+
+            (sysctl_dir / "net.ipv4.tcp_congestion_control").write_text("reno\n", encoding="utf-8", newline="\n")
+            res2 = run_bash(
+                f"""
+                export PATH='{to_bash_path(fake_bin)}':"$PATH"
+                export VSM_ROOT='{root_b}'
+                bash '{net_sh}' restore-sysctl
+                """,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertEqual((sysctl_dir / "net.core.default_qdisc").read_text().strip(), "pfifo_fast")
+            self.assertEqual((sysctl_dir / "net.ipv4.tcp_congestion_control").read_text().strip(), "reno")
+
+    def test_uninstall_preserves_untracked_or_external_cores_and_removes_managed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir(parents=True)
+            ensure_test_jq(fake_bin)
+            (root / "usr/local/bin").mkdir(parents=True)
+            (root / "etc/vps-sub-meter").mkdir(parents=True)
+            (root / "var/lib/vps-sub-meter").mkdir(parents=True)
+            (root / "etc/sysctl.d").mkdir(parents=True)
+            ext_xray = root / "usr/local/bin/xray"
+            ext_sb = root / "usr/local/bin/sing-box"
+            legacy_sysctl = root / "etc/sysctl.d/99-vps-sub-meter.conf"
+            ext_xray.write_text("external-xray", encoding="utf-8")
+            ext_sb.write_text("external-sb", encoding="utf-8")
+            legacy_sysctl.write_text("net.ipv4.tcp_congestion_control = bbr\n", encoding="utf-8")
+
+            uninstall_sh = to_bash_path(REPO_ROOT / "scripts/uninstall.sh")
+            root_b = to_bash_path(root)
+            res = run_bash(
+                f"""
+                chmod +x '{to_bash_path(fake_bin)}'/* 2>/dev/null || true
+                export PATH='{to_bash_path(fake_bin)}':"$PATH"
+                bash '{uninstall_sh}' --root '{root_b}' --yes --no-backup
+                """
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(ext_xray.exists())
+            self.assertTrue(ext_sb.exists())
+            self.assertTrue(legacy_sysctl.exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir(parents=True)
+            ensure_test_jq(fake_bin)
+            managed_xray = root / "usr/local/lib/vps-sub-meter/bin/xray"
+            external_sb = root / "usr/local/bin/sing-box"
+            managed_xray.parent.mkdir(parents=True)
+            external_sb.parent.mkdir(parents=True)
+            managed_xray.write_text("managed-xray", encoding="utf-8")
+            external_sb.write_text("external-sb", encoding="utf-8")
+            (root / "var/lib/vps-sub-meter").mkdir(parents=True)
+            (root / "var/lib/vps-sub-meter/host-state.json").write_text(
+                """{
+  "schema": 1,
+  "accounts_created": [],
+  "groups_created": [],
+  "dirs_created": [],
+  "units_managed": [],
+  "cores": {
+    "xray": {"ownership": "managed", "bin": "/usr/local/lib/vps-sub-meter/bin/xray"},
+    "sing_box": {"ownership": "external", "bin": "/usr/local/bin/sing-box"}
+  },
+  "ufw_rules": [],
+  "sysctl": {"managed_file": null, "keys": {}}
+}
+""",
+                encoding="utf-8",
+            )
+            root_b = to_bash_path(root)
+            res = run_bash(
+                f"""
+                chmod +x '{to_bash_path(fake_bin)}'/* 2>/dev/null || true
+                export PATH='{to_bash_path(fake_bin)}':"$PATH"
+                bash '{uninstall_sh}' --root '{root_b}' --yes --no-backup
+                """
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(managed_xray.exists())
+            self.assertTrue(external_sb.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1068,9 +1068,15 @@ function maintenance() {
       row("更新代理内核", "安装脚本指定的 Xray 和 sing-box 版本，并应用当前配置。",
         button("更新内核", () => confirmJob("更新代理内核", "更新期间代理服务可能短暂重启。",
           { action: "core-update" }), { disabled: !live })),
-      row("内核网络参数", "应用现有 BBR、UDP 缓冲区和 MPTCP 设置。",
-        button("调优网络", () => confirmJob("调优内核网络参数", "将使用当前部署的网络调优脚本。",
-          { action: "network-tune" }), { disabled: !live }))),
+      row("内核网络参数", "按需查看 BBR、UDP 缓冲区和 MPTCP 当前值与建议值，显式应用或恢复原值（默认不改动宿主机 sysctl）。",
+        button("查看参数状态", async () => {
+          const preview = await readAction("network-tune-preview");
+          await dialog("内核网络参数状态", element("pre", {}, preview.message), { onlyClose: true });
+        }, { disabled: !live }),
+        button("调优网络", () => confirmJob("调优内核网络参数", "将仅应用项目推荐的 BBR / UDP 网络参数并记录原值。",
+          { action: "network-tune" }), { disabled: !live }),
+        button("恢复原值", () => confirmJob("恢复内核网络参数", "仅恢复项目有记录且未被管理员手动改过的参数。",
+          { action: "network-tune-restore" }), { disabled: !live }))),
     card("程序升级",
       row("检查升级兼容性", "检查现有部署的版本与迁移兼容性。",
         button("检查兼容性", () => runJob("检查升级兼容性", { action: "upgrade-check" }), { disabled: !live })),

@@ -1264,7 +1264,6 @@ initialize() {
   if [[ $root == / ]]; then
     "$script_dir/cores.sh" ensure || rc=$?
     if ((rc == 0)); then
-      "$script_dir/net.sh" tune-sysctl || printf '内核参数调优未全部生效，继续部署。\n' >&2
       if [[ $mode == ip ]]; then
         "$script_dir/cert.sh" self-signed "$sni" || rc=$?
       else
@@ -1442,17 +1441,25 @@ update_cores() {
     pause_if_interactive
     return 1
   fi
-  menu_heading '更新代理内核 (Xray / sing-box)'
+  menu_heading '更新代理内核 / 网络参数调优'
   printf '  Xray 当前: %s%s\n' "$CUR_XRAY_VER" "${LATEST_XRAY_VER:+  |  GitHub 最新: $LATEST_XRAY_VER}"
   printf '  sing-box 当前: %s%s\n\n' "$CUR_SB_VER" "${LATEST_SB_VER:+  |  GitHub 最新: $LATEST_SB_VER}"
   if ((HAS_XRAY_UPDATE || HAS_SB_UPDATE)) && [[ -n $LATEST_XRAY_VER || -n $LATEST_SB_VER ]]; then
     menu_item 1 '更新到脚本指定稳定版本'
     menu_item 2 '更新到 GitHub 最新 Release 版本'
+    menu_item 3 '显式网络参数调优 / 预览 / 恢复 (BBR / UDP)'
     menu_item 0 '返回主菜单'
-    choose 2 '选择更新目标' 1 || return 0
-    [[ $answer == 2 ]] && use_latest=1
+    choose 3 '选择维护操作' 1 || return 0
+    case $answer in
+      2) use_latest=1 ;;
+      3) manage_network_tune; return $? ;;
+    esac
   else
-    confirm '确认更新 Xray 与 sing-box 内核到脚本指定版本' 1 || return 0
+    menu_item 1 '更新 Xray 与 sing-box 内核到脚本指定版本'
+    menu_item 2 '显式网络参数调优 / 预览 / 恢复 (BBR / UDP)'
+    menu_item 0 '返回主菜单'
+    choose 2 '选择维护操作' 1 || return 0
+    [[ $answer == 2 ]] && { manage_network_tune; return $?; }
   fi
   if [[ $root == / ]]; then
     if ((use_latest)); then
@@ -1468,6 +1475,46 @@ update_cores() {
   if ((rc == 0)); then
     invalidate_version_cache
   fi
+  pause_if_interactive
+  return "$rc"
+}
+
+manage_network_tune() {
+  local rc=0
+  if [[ ! -f $script_dir/net.sh ]]; then
+    printf '找不到网络调优脚本: %s\n' "$script_dir/net.sh" >&2
+    pause_if_interactive
+    return 1
+  fi
+  menu_heading '内核网络参数调优 (BBR / UDP / MPTCP)'
+  VSM_ROOT="$root" bash "$script_dir/net.sh" tune-preview || true
+  printf '\n'
+  if [[ $root != / ]]; then
+    printf '沙箱模式下仅展示预览，不修改宿主机 sysctl。\n' >&2
+    pause_if_interactive
+    return 0
+  fi
+  menu_item 1 '应用全部推荐参数（记录原值）'
+  menu_item 2 '仅应用指定键（逗号分隔，如 net.ipv4.tcp_congestion_control,net.core.default_qdisc）'
+  menu_item 3 '恢复项目记录的原值（跳过管理员后续改动过的键）'
+  menu_item 0 '返回'
+  choose 3 '选择操作' 0 || return 0
+  case $answer in
+    1)
+      confirm '确认写入 /etc/sysctl.d/99-vps-sub-meter.conf 并应用推荐参数' 2 || return 0
+      VSM_ROOT="$root" bash "$script_dir/net.sh" tune-sysctl || rc=$?
+      ;;
+    2)
+      ask '请输入要应用的 sysctl 键（逗号分隔）' '' || return 0
+      [[ -n $answer ]] || return 0
+      confirm "确认应用选中的参数 ($answer)" 2 || return 0
+      VSM_ROOT="$root" bash "$script_dir/net.sh" tune-sysctl --keys "$answer" || rc=$?
+      ;;
+    3)
+      confirm '确认恢复项目有记录且未被手动改动的参数' 2 || return 0
+      VSM_ROOT="$root" bash "$script_dir/net.sh" restore-sysctl || rc=$?
+      ;;
+  esac
   pause_if_interactive
   return "$rc"
 }

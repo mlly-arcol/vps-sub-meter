@@ -223,7 +223,7 @@ print("\x1f".join(clean(x) for x in fields))
   elif [[ -n "$latest_vsm" ]]; then
     latest_note="v${latest_vsm}"
   else
-    latest_note="$(c_paint 33 '暂未检测到已签名 Release（升级时将自动从 dev 分支源码编译）')"
+    latest_note="$(c_paint 33 '暂未检测到已签名 Release（请使用 --from-source 显式源码编译）')"
   fi
 
   echo ""
@@ -348,7 +348,7 @@ print("\x1f".join(str(x).replace("\x1f", " ") for x in [
   else
     echo "  2. 安装 vps-sub-meter v2 并事务化迁移节点密钥、订阅凭据、证书与流量账本"
   fi
-  echo "  3. 检查官方 Xray / sing-box 内核版本及 BBR / UDP 系统调优参数"
+  echo "  3. 检查官方 Xray / sing-box 内核版本（默认保留宿主机 sysctl 网络参数）"
   echo "  4. 执行 vsm apply 双内核校验配置并平滑重启服务，随后停用旧版残留单元"
 
   echo ""
@@ -388,27 +388,23 @@ if [[ "$EXISTING_GEN" == "none" ]]; then
   exit 3
 fi
 
-# Delegate to signed Release upgrade.sh when run directly from raw git branch
-# without embedded public key and without explicit --local-dir / --from-source.
+# Default upgrade MUST use signed precompiled release artifacts; source builds require explicit --from-source.
 if [[ -z "$LOCAL_DIR" && "$FROM_SOURCE" -eq 0 && "$VSM_PUBLIC_KEY_PEM" == @* ]]; then
-  release_url="https://github.com/${REPO_SLUG}/releases/latest/download/upgrade.sh"
+  release_url=${VSM_RELEASE_UPGRADE_URL:-"https://github.com/${REPO_SLUG}/releases/latest/download/upgrade.sh"}
   tmp_dl=$(mktemp -d)
   if curl -fsSL --proto '=https' --connect-timeout 8 --max-time 30 \
       -o "$tmp_dl/upgrade.sh" "$release_url" 2>/dev/null \
       && grep -q 'BEGIN PUBLIC KEY' "$tmp_dl/upgrade.sh"; then
     pass_flags=()
     [[ "$FORCE_TEMPLATES" -eq 1 ]] && pass_flags+=(--force-templates)
+    [[ "$RELEASE_ONLY" -eq 1 ]] && pass_flags+=(--release-only)
     bash "$tmp_dl/upgrade.sh" "${pass_flags[@]}"
     rm -rf "$tmp_dl"
     exit 0
   fi
   rm -rf "$tmp_dl"
-  if [[ "$RELEASE_ONLY" -eq 1 ]]; then
-    echo "找不到已签名的发行包，未执行升级。" >&2
-    exit 2
-  fi
-  echo "未检测到已签名的最新 Release upgrade.sh，自动回退为源码构建升级（分支: ${SOURCE_BRANCH}）..."
-  FROM_SOURCE=1
+  echo "未获取到已签名的 Release 升级脚本，已中止升级（现网未做任何改动）；如需源码构建请显式附加 --from-source。" >&2
+  exit 2
 fi
 
 apt-get update -qq
@@ -499,9 +495,11 @@ if [[ "$FORCE_TEMPLATES" -eq 1 || "$EXISTING_GEN" != "v2" ]]; then
 fi
 bash "$STAGE_DIR/scripts/install.sh" "${INSTALL_FLAGS[@]}"
 
-# 3. Ensure official Xray + sing-box cores and BBR/UDP sysctl tuning
+# 3. Ensure official Xray + sing-box cores (preserve host sysctl; only show status if legacy conf exists)
 bash /usr/local/lib/vps-sub-meter/cores.sh ensure
-bash /usr/local/lib/vps-sub-meter/net.sh tune-sysctl || true
+if [[ -e /etc/sysctl.d/99-vps-sub-meter.conf ]]; then
+  bash /usr/local/lib/vps-sub-meter/net.sh tune-preview || true
+fi
 
 # 4. Run non-destructive configuration & traffic state migration for legacy versions
 if [[ "$EXISTING_GEN" != "v2" ]]; then

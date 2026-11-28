@@ -74,7 +74,12 @@ pub enum Action {
     DetectNetwork,
     CoreVersions,
     CoreUpdate,
-    NetworkTune,
+    NetworkTune {
+        #[serde(default)]
+        keys: Vec<String>,
+    },
+    NetworkTunePreview,
+    NetworkTuneRestore,
     ArgoCheck,
     ArgoRefresh,
     CertificateStatus,
@@ -106,6 +111,7 @@ impl Action {
                 | Self::DetectNetwork
                 | Self::CoreVersions
                 | Self::CertificateStatus
+                | Self::NetworkTunePreview
         )
     }
 
@@ -216,9 +222,28 @@ impl Action {
                     output.push_str(result["message"].as_str().unwrap_or_default());
                 }
             }
-            Self::NetworkTune => {
+            Self::NetworkTune { keys } => {
                 require_live(root)?;
-                script(root, "net.sh", &["tune-sysctl"], None, &mut output)?;
+                if keys.is_empty() {
+                    script(root, "net.sh", &["tune-sysctl"], None, &mut output)?;
+                } else {
+                    let joined = keys.join(",");
+                    script(
+                        root,
+                        "net.sh",
+                        &["tune-sysctl", "--keys", &joined],
+                        None,
+                        &mut output,
+                    )?;
+                }
+            }
+            Self::NetworkTunePreview => {
+                require_live(root)?;
+                script(root, "net.sh", &["tune-preview"], None, &mut output)?;
+            }
+            Self::NetworkTuneRestore => {
+                require_live(root)?;
+                script(root, "net.sh", &["restore-sysctl"], None, &mut output)?;
             }
             Self::ArgoCheck | Self::ArgoRefresh => {
                 require_live(root)?;
@@ -511,9 +536,6 @@ fn configure(
             || (matches!(change, Change::BindDomain) && previous.is_none())
         {
             script(root, "cores.sh", &["ensure"], None, &mut output)?;
-            if let Err(error) = script(root, "net.sh", &["tune-sysctl"], None, &mut output) {
-                output.push_str(&format!("内核参数调优未全部生效：{error}\n"));
-            }
         }
         if matches!(change, Change::Deploy | Change::BindDomain) {
             if config.is_ip_mode() {

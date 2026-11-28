@@ -109,16 +109,22 @@ jobs:
           export VSM_SIGNING_KEY="$seed_file"
           export VSM_RELEASE_PUBLIC_KEY_HEX="$PUBLIC_KEY_HEX"
 
-          tar -czf dist/vps-sub-meter-bundle.tar.gz templates scripts
+          VSM_RELEASE_PUBLIC_KEY_HEX="$PUBLIC_KEY_HEX" python3 scripts/prepare-installer.py --template scripts/install.sh dist/install.sh
+          VSM_RELEASE_PUBLIC_KEY_HEX="$PUBLIC_KEY_HEX" python3 scripts/prepare-installer.py --template scripts/upgrade.sh dist/upgrade.sh
+          install -m 0755 scripts/uninstall.sh dist/uninstall.sh
+
+          bundle_stage=$(mktemp -d)
+          trap 'rm -f "$seed_file"; rm -rf "$bundle_stage"' EXIT
+          cp -r templates scripts "$bundle_stage/"
+          install -m 0755 dist/install.sh "$bundle_stage/scripts/install.sh"
+          install -m 0755 dist/upgrade.sh "$bundle_stage/scripts/upgrade.sh"
+          tar -czf dist/vps-sub-meter-bundle.tar.gz -C "$bundle_stage" templates scripts
+
           for arch in amd64 arm64; do
             bash scripts/generate-manifest.sh \
               "$RELEASE_REPOSITORY" "$TAG" "$arch" \
               "dist/vps-sub-meter-linux-$arch" "dist/vps-sub-meter-bundle.tar.gz" "dist/manifest-$arch.json"
           done
-
-          VSM_RELEASE_PUBLIC_KEY_HEX="$PUBLIC_KEY_HEX" python3 scripts/prepare-installer.py --template scripts/install.sh dist/install.sh
-          VSM_RELEASE_PUBLIC_KEY_HEX="$PUBLIC_KEY_HEX" python3 scripts/prepare-installer.py --template scripts/upgrade.sh dist/upgrade.sh
-          install -m 0755 scripts/uninstall.sh dist/uninstall.sh
           ( cd dist && sha256sum vps-sub-meter-linux-* vps-sub-meter-bundle.tar.gz manifest-*.json install.sh upgrade.sh uninstall.sh > SHA256SUMS )
 
           retry() {

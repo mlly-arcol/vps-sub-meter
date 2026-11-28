@@ -12,67 +12,151 @@ blue()  { echo -e "\033[36m\033[01m$*\033[0m"; }
 
 LOCAL_DIR=""
 FORCE_TEMPLATES=0
+ROOT="/"
 PASS_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --local-dir) LOCAL_DIR=${2:?missing dir}; shift 2 ;;
     --force-templates) FORCE_TEMPLATES=1; shift ;;
+    --root) ROOT=${2:?missing root}; shift 2 ;;
     *) PASS_ARGS+=("$1"); shift ;;
   esac
 done
 
-if [[ "${EUID}" -ne 0 ]]; then
-  echo "请使用 root 运行此安装脚本" >&2
-  exit 2
+prefix=${ROOT%/}
+if [[ "$ROOT" == "/" ]]; then
+  prefix=""
+  if [[ "${EUID}" -ne 0 ]]; then
+    echo "请使用 root 运行此安装脚本" >&2
+    exit 2
+  fi
+  if [[ ! -r /etc/os-release ]]; then
+    echo "无法识别操作系统" >&2
+    exit 2
+  fi
+  . /etc/os-release
+  case "${ID}" in
+    debian|ubuntu) ;;
+    *) echo "仅支持 Debian 或 Ubuntu" >&2; exit 2 ;;
+  esac
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates curl jq openssl socat tar unzip nftables >/dev/null
 fi
 
-if [[ ! -r /etc/os-release ]]; then
-  echo "无法识别操作系统" >&2
-  exit 2
-fi
-. /etc/os-release
-case "${ID}" in
-  debian|ubuntu) ;;
-  *) echo "仅支持 Debian 或 Ubuntu" >&2; exit 2 ;;
-esac
+HOST_STATE="${prefix}/var/lib/vps-sub-meter/host-state.json"
 
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-  ca-certificates curl jq openssl socat tar unzip nftables >/dev/null
+init_host_state() {
+  mkdir -p "${prefix}/var/lib/vps-sub-meter"
+  if [[ ! -f "$HOST_STATE" ]]; then
+    cat >"$HOST_STATE" <<'EOF'
+{
+  "schema": 1,
+  "accounts_created": [],
+  "groups_created": [],
+  "dirs_created": [],
+  "units_managed": [],
+  "cores": {},
+  "ufw_rules": [],
+  "sysctl": {
+    "managed_file": null,
+    "keys": {}
+  }
+}
+EOF
+    chmod 0640 "$HOST_STATE"
+  fi
+}
+
+append_host_state_item() {
+  local field=${1:?} value=${2:?}
+  command -v jq >/dev/null 2>&1 || return 0
+  init_host_state
+  local tmp
+  tmp=$(mktemp "${prefix}/var/lib/vps-sub-meter/.host-state.XXXXXX")
+  jq --arg f "$field" --arg v "$value" \
+    '.[$f] = ((.[$f] // []) | if index($v) then . else . + [$v] end)' \
+    "$HOST_STATE" >"$tmp"
+  chmod 0640 "$tmp"
+  mv -f "$tmp" "$HOST_STATE"
+}
 
 ensure_accounts_and_dirs() {
-  getent group vsm-cert >/dev/null || groupadd --system vsm-cert
-  for u in vps-sub-meter xray sing-box; do
-    getent group "$u" >/dev/null || groupadd --system "$u"
-    if ! id -u "$u" >/dev/null 2>&1; then
-      useradd --system --gid "$u" --no-create-home --shell /usr/sbin/nologin "$u"
+  local new_groups=() new_accounts=() new_dirs=()
+
+  if [[ "$ROOT" == "/" ]]; then
+    if ! getent group vsm-cert >/dev/null 2>&1; then
+      groupadd --system vsm-cert
+      new_groups+=("vsm-cert")
     fi
-    usermod -aG vsm-cert "$u"
+    for u in vps-sub-meter xray sing-box; do
+      if ! getent group "$u" >/dev/null 2>&1; then
+        groupadd --system "$u"
+        new_groups+=("$u")
+      fi
+      if ! id -u "$u" >/dev/null 2>&1; then
+        useradd --system --gid "$u" --no-create-home --shell /usr/sbin/nologin "$u"
+        new_accounts+=("$u")
+      fi
+      usermod -aG vsm-cert "$u"
+    done
+  fi
+
+  local d
+  for d in \
+    /etc/vps-sub-meter \
+    /etc/vps-sub-meter/templates \
+    /etc/vps-sub-meter/xray \
+    /etc/vps-sub-meter/sing-box \
+    /var/lib/vps-sub-meter \
+    /var/lib/vps-sub-meter/acme-webroot/.well-known/acme-challenge \
+    /var/lib/vps-sub-meter/certificates \
+    /var/lib/vps-sub-meter/generations \
+    /usr/local/lib/vps-sub-meter; do
+    if [[ ! -d "${prefix}${d}" ]]; then
+      new_dirs+=("$d")
+    fi
   done
 
-  mkdir -p /etc/vps-sub-meter/templates \
-           /etc/vps-sub-meter/xray /etc/vps-sub-meter/sing-box \
-           /var/lib/vps-sub-meter/acme-webroot/.well-known/acme-challenge \
-           /var/lib/vps-sub-meter/certificates \
-           /var/lib/vps-sub-meter/generations \
-           /usr/local/lib/vps-sub-meter
+  mkdir -p "${prefix}/etc/vps-sub-meter/templates" \
+           "${prefix}/etc/vps-sub-meter/xray" \
+           "${prefix}/etc/vps-sub-meter/sing-box" \
+           "${prefix}/var/lib/vps-sub-meter/acme-webroot/.well-known/acme-challenge" \
+           "${prefix}/var/lib/vps-sub-meter/certificates" \
+           "${prefix}/var/lib/vps-sub-meter/generations" \
+           "${prefix}/usr/local/lib/vps-sub-meter" \
+           "${prefix}/usr/local/bin"
 
-  chown root:root /etc/vps-sub-meter
-  chmod 0755 /etc/vps-sub-meter
-  chown root:vps-sub-meter /etc/vps-sub-meter/templates
-  chmod 0750 /etc/vps-sub-meter/templates
-  chown root:xray /etc/vps-sub-meter/xray
-  chmod 0750 /etc/vps-sub-meter/xray
-  chown root:sing-box /etc/vps-sub-meter/sing-box
-  chmod 0750 /etc/vps-sub-meter/sing-box
+  if [[ "$ROOT" == "/" ]]; then
+    chown root:root /etc/vps-sub-meter
+    chmod 0755 /etc/vps-sub-meter
+    chown root:vps-sub-meter /etc/vps-sub-meter/templates
+    chmod 0750 /etc/vps-sub-meter/templates
+    chown root:xray /etc/vps-sub-meter/xray
+    chmod 0750 /etc/vps-sub-meter/xray
+    chown root:sing-box /etc/vps-sub-meter/sing-box
+    chmod 0750 /etc/vps-sub-meter/sing-box
 
-  chown root:vps-sub-meter /var/lib/vps-sub-meter /var/lib/vps-sub-meter/generations
-  chmod 0775 /var/lib/vps-sub-meter
-  chmod 0750 /var/lib/vps-sub-meter/generations
-  chown -R vps-sub-meter:vps-sub-meter /var/lib/vps-sub-meter/acme-webroot
-  chmod 0755 /var/lib/vps-sub-meter/acme-webroot /var/lib/vps-sub-meter/acme-webroot/.well-known
-  chown root:vsm-cert /var/lib/vps-sub-meter/certificates
-  chmod 0750 /var/lib/vps-sub-meter/certificates
+    chown root:vps-sub-meter /var/lib/vps-sub-meter /var/lib/vps-sub-meter/generations
+    chmod 0775 /var/lib/vps-sub-meter
+    chmod 0750 /var/lib/vps-sub-meter/generations
+    chown -R vps-sub-meter:vps-sub-meter /var/lib/vps-sub-meter/acme-webroot
+    chmod 0755 /var/lib/vps-sub-meter/acme-webroot /var/lib/vps-sub-meter/acme-webroot/.well-known
+    chown root:vsm-cert /var/lib/vps-sub-meter/certificates
+    chmod 0750 /var/lib/vps-sub-meter/certificates
+  fi
+
+  init_host_state
+  local item
+  for item in "${new_groups[@]:-}"; do
+    [[ -n "$item" ]] && append_host_state_item "groups_created" "$item"
+  done
+  for item in "${new_accounts[@]:-}"; do
+    [[ -n "$item" ]] && append_host_state_item "accounts_created" "$item"
+  done
+  for item in "${new_dirs[@]:-}"; do
+    [[ -n "$item" ]] && append_host_state_item "dirs_created" "$item"
+  done
 }
 
 install_from_dir() {
@@ -81,31 +165,49 @@ install_from_dir() {
     red "安装包缺少 scripts/ly.sh，已中止安装。" >&2
     exit 2
   fi
-  install -m 0755 "$src/scripts/ly.sh" /usr/local/lib/vps-sub-meter/.ly.sh.new
-  mv -fT /usr/local/lib/vps-sub-meter/.ly.sh.new /usr/local/lib/vps-sub-meter/ly.sh
-  install -m 0755 "$src/vps-sub-meter" /usr/local/bin/.vps-sub-meter.new
-  mv -f /usr/local/bin/.vps-sub-meter.new /usr/local/bin/vps-sub-meter
-  cat >/usr/local/bin/.vsm.new <<'EOF'
+  install -m 0755 "$src/scripts/ly.sh" "${prefix}/usr/local/lib/vps-sub-meter/.ly.sh.new"
+  mv -fT "${prefix}/usr/local/lib/vps-sub-meter/.ly.sh.new" "${prefix}/usr/local/lib/vps-sub-meter/ly.sh"
+  install -m 0755 "$src/vps-sub-meter" "${prefix}/usr/local/bin/.vps-sub-meter.new"
+  mv -f "${prefix}/usr/local/bin/.vps-sub-meter.new" "${prefix}/usr/local/bin/vps-sub-meter"
+  if [[ "$ROOT" == "/" ]]; then
+    cat >"${prefix}/usr/local/bin/.vsm.new" <<'EOF'
 #!/usr/bin/env bash
 if [[ $# -eq 0 && -t 0 && -t 1 && -t 2 ]]; then
   exec /usr/local/lib/vps-sub-meter/ly.sh
 fi
 exec /usr/local/bin/vps-sub-meter "$@"
 EOF
-  chmod 0755 /usr/local/bin/.vsm.new
-  mv -fT /usr/local/bin/.vsm.new /usr/local/bin/vsm
-  ln -sfn /usr/local/lib/vps-sub-meter/ly.sh /usr/local/bin/ly
+  else
+    cat >"${prefix}/usr/local/bin/.vsm.new" <<EOF
+#!/usr/bin/env bash
+if [[ \$# -eq 0 && -t 0 && -t 1 && -t 2 ]]; then
+  exec "${prefix}/usr/local/lib/vps-sub-meter/ly.sh" --root "${ROOT}"
+fi
+exec "${prefix}/usr/local/bin/vps-sub-meter" --root "${ROOT}" "\$@"
+EOF
+  fi
+  chmod 0755 "${prefix}/usr/local/bin/.vsm.new"
+  mv -fT "${prefix}/usr/local/bin/.vsm.new" "${prefix}/usr/local/bin/vsm"
+  if [[ "$ROOT" == "/" ]]; then
+    ln -sfn /usr/local/lib/vps-sub-meter/ly.sh /usr/local/bin/ly
+  else
+    ln -sfn "${prefix}/usr/local/lib/vps-sub-meter/ly.sh" "${prefix}/usr/local/bin/ly"
+  fi
 
   for s in cores.sh cert.sh net.sh argo.sh migrate-sbctl.sh migrate_legacy.py upgrade.sh uninstall.sh; do
     if [[ -f "$src/scripts/$s" ]]; then
-      install -m 0755 "$src/scripts/$s" "/usr/local/lib/vps-sub-meter/$s"
+      install -m 0755 "$src/scripts/$s" "${prefix}/usr/local/lib/vps-sub-meter/$s"
     fi
   done
 
   for t in default-config.toml mihomo.yaml sing-box.json; do
     if [[ -f "$src/templates/$t" ]]; then
-      if [[ "$FORCE_TEMPLATES" -eq 1 || ! -f "/etc/vps-sub-meter/templates/$t" ]]; then
-        install -m 0640 -o root -g vps-sub-meter "$src/templates/$t" "/etc/vps-sub-meter/templates/$t"
+      if [[ "$FORCE_TEMPLATES" -eq 1 || ! -f "${prefix}/etc/vps-sub-meter/templates/$t" ]]; then
+        if [[ "$ROOT" == "/" ]]; then
+          install -m 0640 -o root -g vps-sub-meter "$src/templates/$t" "${prefix}/etc/vps-sub-meter/templates/$t"
+        else
+          install -m 0640 "$src/templates/$t" "${prefix}/etc/vps-sub-meter/templates/$t"
+        fi
       fi
     fi
   done
@@ -166,10 +268,10 @@ install_from_dir "$work_dir"
 green "vps-sub-meter 已安装（快捷命令: vsm / ly）"
 
 if [[ ${#PASS_ARGS[@]} -gt 0 ]]; then
-  /usr/local/bin/vps-sub-meter "${PASS_ARGS[@]}"
+  "${prefix}/usr/local/bin/vps-sub-meter" --root "$ROOT" "${PASS_ARGS[@]}"
 elif [[ -t 0 ]]; then
-  /usr/local/bin/ly
+  "${prefix}/usr/local/bin/ly"
 elif { : </dev/tty; } 2>/dev/null; then
-  /usr/local/bin/ly </dev/tty
+  "${prefix}/usr/local/bin/ly" </dev/tty
 fi
 }

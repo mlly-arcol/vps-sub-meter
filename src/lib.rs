@@ -1,5 +1,6 @@
 pub mod apply;
 pub mod config;
+pub mod host_state;
 pub mod qr;
 pub mod render;
 pub mod secrets;
