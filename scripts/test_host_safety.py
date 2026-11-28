@@ -140,6 +140,34 @@ else:
 
 
 class HostSafetyTests(unittest.TestCase):
+    def test_install_from_local_dir_can_replace_an_existing_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "root"
+            bundle = work / "bundle"
+            scripts = bundle / "scripts"
+            scripts.mkdir(parents=True)
+            (scripts / "ly.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            binary = bundle / "vps-sub-meter"
+            installed = root / "usr/local/bin/vps-sub-meter"
+            host_state = root / "var/lib/vps-sub-meter/host-state.json"
+            install = (
+                f"bash '{to_bash_path(REPO_ROOT / 'scripts/install.sh')}' "
+                f"--root '{to_bash_path(root)}' --local-dir '{to_bash_path(bundle)}'"
+            )
+
+            binary.write_bytes(b"initial binary")
+            first = run_bash(install)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(installed.read_bytes(), b"initial binary")
+            recorded = host_state.read_bytes()
+
+            binary.write_bytes(b"replacement binary")
+            second = run_bash(install)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(installed.read_bytes(), b"replacement binary")
+            self.assertEqual(host_state.read_bytes(), recorded)
+
     def test_release_workflow_injects_public_key_before_bundling(self):
         yml = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         prep_idx = yml.index("prepare-installer.py --template scripts/upgrade.sh")

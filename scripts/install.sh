@@ -148,14 +148,14 @@ ensure_accounts_and_dirs() {
 
   init_host_state
   local item
-  for item in "${new_groups[@]:-}"; do
-    [[ -n "$item" ]] && append_host_state_item "groups_created" "$item"
+  for item in "${new_groups[@]}"; do
+    append_host_state_item "groups_created" "$item"
   done
-  for item in "${new_accounts[@]:-}"; do
-    [[ -n "$item" ]] && append_host_state_item "accounts_created" "$item"
+  for item in "${new_accounts[@]}"; do
+    append_host_state_item "accounts_created" "$item"
   done
-  for item in "${new_dirs[@]:-}"; do
-    [[ -n "$item" ]] && append_host_state_item "dirs_created" "$item"
+  for item in "${new_dirs[@]}"; do
+    append_host_state_item "dirs_created" "$item"
   done
 }
 
