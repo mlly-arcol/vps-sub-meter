@@ -1,15 +1,18 @@
 //! Transactional configuration validation, generation publication, systemd unit
-//! reconciliation, and automatic rollback on failure.
+//! reconciliation, readiness verification, differential updates, and automatic rollback.
 
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
 use crate::config::{CONFIG_REL, Config, VAR_DIR};
 use crate::render::{self, ClientBundle, CompiledDeployment};
 use crate::secrets::{Secrets, random_hex};
+use crate::serve::{SERVE_READY_REL, ServeReady};
 use crate::store::{
     self, CURRENT_REL, GenerationMeta, SERVE_AUTH_REL, SINGBOX_CONFIG_REL, ServeAuth,
     XRAY_CONFIG_REL,
@@ -22,6 +25,12 @@ const UNIT_CERT_RENEW_SERVICE: &str =
     include_str!("../templates/systemd/vps-sub-meter-cert-renew.service");
 const UNIT_CERT_RENEW_TIMER: &str =
     include_str!("../templates/systemd/vps-sub-meter-cert-renew.timer");
+
+const UNIT_VSM_REL: &str = "etc/systemd/system/vps-sub-meter.service";
+const UNIT_XRAY_REL: &str = "etc/systemd/system/vps-sub-meter-xray.service";
+const UNIT_SINGBOX_REL: &str = "etc/systemd/system/vps-sub-meter-singbox.service";
+const UNIT_CERT_RENEW_SVC_REL: &str = "etc/systemd/system/vps-sub-meter-cert-renew.service";
+const UNIT_CERT_RENEW_TIMER_REL: &str = "etc/systemd/system/vps-sub-meter-cert-renew.timer";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyError {
@@ -48,7 +57,273 @@ pub struct ApplyReport {
     pub singbox_nodes: usize,
     pub xray_restarted: bool,
     pub singbox_restarted: bool,
+    pub serve_restarted: bool,
+    pub hy2_rules_updated: bool,
     pub argo_warning: Option<String>,
+    pub firewall_warning: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureStage {
+    BeforeServiceSwitch,
+    AfterServiceSwitch,
+    DuringGenerationPublish,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hy2RuleSpec {
+    pub interface: String,
+    pub range: String,
+    pub target_port: u16,
+}
+
+pub trait HostOps {
+    fn is_live(&self) -> bool;
+    fn manage_in_sandbox(&self) -> bool {
+        false
+    }
+    fn systemctl(&self, args: &[&str]) -> Result<(), ApplyError>;
+    fn is_active(&self, unit: &str) -> bool;
+    fn is_enabled(&self, unit: &str) -> bool;
+    fn unit_exists(&self, root: &Path, unit: &str) -> bool;
+    fn main_pid(&self, unit: &str) -> Option<u32>;
+    fn apply_hy2(&self, spec: &Hy2RuleSpec) -> Result<(), ApplyError>;
+    fn cleanup_hy2(&self) -> Result<(), ApplyError>;
+    fn hy2_rule_matches(&self, expected: Option<&Hy2RuleSpec>) -> bool;
+    fn sync_ufw(&self, specs: &[String]) -> Option<String>;
+    fn refresh_argo(&self, config: &Config) -> Option<String>;
+    fn fix_permissions(&self, gen_dir: &Path);
+    fn verify_serve_ready(
+        &self,
+        root: &Path,
+        config: &Config,
+        old_pid: Option<u32>,
+        restarted: bool,
+    ) -> Result<(), ApplyError>;
+    fn verify_unit_active(&self, unit: &str) -> Result<(), ApplyError>;
+}
+
+pub struct LiveHostOps;
+
+impl HostOps for LiveHostOps {
+    fn is_live(&self) -> bool {
+        true
+    }
+
+    fn systemctl(&self, args: &[&str]) -> Result<(), ApplyError> {
+        let status = Command::new("systemctl").args(args).status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(ApplyError::System(format!(
+                "systemctl {} 失败",
+                args.join(" ")
+            )))
+        }
+    }
+
+    fn is_active(&self, unit: &str) -> bool {
+        Command::new("systemctl")
+            .args(["is-active", "--quiet", unit])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn is_enabled(&self, unit: &str) -> bool {
+        Command::new("systemctl")
+            .args(["is-enabled", "--quiet", unit])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn unit_exists(&self, root: &Path, unit: &str) -> bool {
+        root.join("etc/systemd/system").join(unit).exists()
+    }
+
+    fn main_pid(&self, unit: &str) -> Option<u32> {
+        let out = Command::new("systemctl")
+            .args(["show", "-p", "MainPID", "--value", unit])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&pid| pid > 0)
+    }
+
+    fn apply_hy2(&self, spec: &Hy2RuleSpec) -> Result<(), ApplyError> {
+        let helper = Path::new("/usr/local/lib/vps-sub-meter/net.sh");
+        if !helper.is_file() {
+            return Err(ApplyError::System(
+                "找不到 /usr/local/lib/vps-sub-meter/net.sh".into(),
+            ));
+        }
+        let out = Command::new(helper)
+            .args([
+                "apply-hy2",
+                &spec.interface,
+                &spec.range,
+                &spec.target_port.to_string(),
+            ])
+            .output()?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(ApplyError::System(format!(
+                "Hy2 nftables 规则应用失败: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )))
+        }
+    }
+
+    fn cleanup_hy2(&self) -> Result<(), ApplyError> {
+        let helper = Path::new("/usr/local/lib/vps-sub-meter/net.sh");
+        if !helper.is_file() {
+            return Ok(());
+        }
+        let out = Command::new(helper).arg("cleanup-hy2").output()?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(ApplyError::System(format!(
+                "Hy2 nftables 规则清理失败: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )))
+        }
+    }
+
+    fn hy2_rule_matches(&self, expected: Option<&Hy2RuleSpec>) -> bool {
+        let Ok(out) = Command::new("nft")
+            .args(["list", "table", "inet", "vps_sub_meter_hy2"])
+            .output()
+        else {
+            return expected.is_none();
+        };
+        match expected {
+            None => !out.status.success(),
+            Some(spec) => {
+                if !out.status.success() {
+                    return false;
+                }
+                let text = String::from_utf8_lossy(&out.stdout);
+                text.contains(&spec.interface)
+                    && text.contains(&spec.range)
+                    && text.contains(&spec.target_port.to_string())
+            }
+        }
+    }
+
+    fn sync_ufw(&self, specs: &[String]) -> Option<String> {
+        let helper = Path::new("/usr/local/lib/vps-sub-meter/net.sh");
+        if !helper.is_file() || specs.is_empty() {
+            return None;
+        }
+        match Command::new(helper).arg("sync-ufw").args(specs).output() {
+            Ok(out) if out.status.success() => None,
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let msg = if err.is_empty() {
+                    format!("UFW 规则同步退出码: {}", out.status)
+                } else {
+                    format!("UFW 规则同步失败: {err}")
+                };
+                Some(msg)
+            }
+            Err(err) => Some(format!("执行 UFW 同步失败: {err}")),
+        }
+    }
+
+    fn refresh_argo(&self, config: &Config) -> Option<String> {
+        let helper = Path::new("/usr/local/lib/vps-sub-meter/argo.sh");
+        if config.argo.enabled
+            && helper.is_file()
+            && !Command::new(helper)
+                .arg("refresh")
+                .status()
+                .is_ok_and(|status| status.success())
+        {
+            let warning = "Argo 回源规则更新失败，请检查隧道配置与 Cloudflared 服务".to_owned();
+            eprintln!("{warning}");
+            return Some(warning);
+        }
+        None
+    }
+
+    fn fix_permissions(&self, gen_dir: &Path) {
+        fix_live_permissions(gen_dir);
+    }
+
+    fn verify_serve_ready(
+        &self,
+        root: &Path,
+        config: &Config,
+        old_pid: Option<u32>,
+        restarted: bool,
+    ) -> Result<(), ApplyError> {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let ready_path = root.join(SERVE_READY_REL);
+        let cert_exists = !config.is_ip_mode()
+            && root
+                .join(VAR_DIR)
+                .join("certificates")
+                .join(config.tls_sni())
+                .join("fullchain.pem")
+                .is_file();
+
+        let probe_port = if config.is_ip_mode() {
+            config.server.http_fallback_port
+        } else if config.xray_fronts_443() {
+            config.server.loopback_https_port
+        } else {
+            config.server.https_port
+        };
+
+        loop {
+            let active = self.is_active("vps-sub-meter.service");
+            let current_pid = self.main_pid("vps-sub-meter.service");
+            let pid_fresh = !restarted || old_pid.is_none() || current_pid != old_pid;
+            let ready_ok = store::read_no_follow(&ready_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<ServeReady>(&bytes).ok())
+                .is_some_and(|ready| {
+                    let pid_matches = current_pid.is_none_or(|p| p == ready.pid);
+                    let tls_ok = !cert_exists || ready.tls_ready;
+                    pid_matches && tls_ok
+                });
+            let tcp_ok = TcpStream::connect_timeout(
+                &SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), probe_port),
+                Duration::from_millis(200),
+            )
+            .is_ok();
+
+            if active && pid_fresh && ready_ok && tcp_ok {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(ApplyError::System(format!(
+                    "vps-sub-meter.service 就绪检查超时（active={active}, ready_ok={ready_ok}, tcp_ok={tcp_ok}）"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn verify_unit_active(&self, unit: &str) -> Result<(), ApplyError> {
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        loop {
+            if self.is_active(unit) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(ApplyError::System(format!("{unit} 启动后未能保持活跃")));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
 
 pub fn check_kernel_config(binary: &Path, is_xray: bool, json_doc: &str) -> Result<(), ApplyError> {
@@ -197,11 +472,11 @@ pub fn has_pending_changes(
 }
 
 pub fn apply_all(root: &Path) -> Result<ApplyReport, ApplyError> {
-    apply_with_keys(root, false, None, None)
+    apply_with_keys(root, false, None, None, &LiveHostOps, None)
 }
 
 pub fn rotate_node_keys(root: &Path) -> Result<ApplyReport, ApplyError> {
-    apply_with_keys(root, true, None, None)
+    apply_with_keys(root, true, None, None, &LiveHostOps, None)
 }
 
 pub fn apply_candidate(root: &Path, config: Config) -> Result<ApplyReport, ApplyError> {
@@ -214,7 +489,75 @@ pub fn apply_candidate_at_revision(
     revision: Option<&str>,
 ) -> Result<ApplyReport, ApplyError> {
     config.validate()?;
-    apply_with_keys(root, false, Some(config), revision)
+    apply_with_keys(root, false, Some(config), revision, &LiveHostOps, None)
+}
+
+pub fn apply_with_ops(
+    root: &Path,
+    candidate: Option<Config>,
+    revision: Option<&str>,
+    ops: &dyn HostOps,
+    inject_failure: Option<FailureStage>,
+) -> Result<ApplyReport, ApplyError> {
+    if let Some(ref cfg) = candidate {
+        cfg.validate()?;
+    }
+    apply_with_keys(root, false, candidate, revision, ops, inject_failure)
+}
+
+#[derive(Clone)]
+struct UnitSnapshot {
+    unit: &'static str,
+    existed: bool,
+    was_active: bool,
+    was_enabled: bool,
+}
+
+fn hy2_rule_spec(config: &Config) -> Option<Hy2RuleSpec> {
+    if !config.nodes.hysteria2_hop.enabled {
+        return None;
+    }
+    let (start, end) = config.parse_hop_range().ok().flatten()?;
+    Some(Hy2RuleSpec {
+        interface: config.interface.clone(),
+        range: format!("{start}-{end}"),
+        target_port: config.nodes.hysteria2_hop.port,
+    })
+}
+
+fn strip_hy2_hooks(unit_text: &str) -> String {
+    unit_text
+        .lines()
+        .filter(|line| !line.contains("net.sh apply-hy2") && !line.contains("net.sh cleanup-hy2"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_singbox_unit(config: &Config) -> String {
+    let hop_hooks = if config.nodes.hysteria2_hop.enabled
+        && let Ok(Some((start, end))) = config.parse_hop_range()
+    {
+        format!(
+            "ExecStartPre=+/usr/local/lib/vps-sub-meter/net.sh apply-hy2 {} {}-{} {}\n\
+             ExecStopPost=+/usr/local/lib/vps-sub-meter/net.sh cleanup-hy2\n",
+            config.interface, start, end, config.nodes.hysteria2_hop.port
+        )
+    } else {
+        "ExecStartPre=+/usr/local/lib/vps-sub-meter/net.sh cleanup-hy2\n".to_owned()
+    };
+    UNIT_SINGBOX.replace("{{HY2_HOOKS}}", &hop_hooks)
+}
+
+fn serve_listener_or_tls_changed(old: Option<&Config>, new: &Config) -> bool {
+    let Some(old) = old else {
+        return true;
+    };
+    old.server != new.server
+        || old.domain != new.domain
+        || old.public_ip != new.public_ip
+        || old.argo.enabled != new.argo.enabled
+        || old.argo.loopback_sub_port != new.argo.loopback_sub_port
+        || old.xray_fronts_443() != new.xray_fronts_443()
 }
 
 fn apply_with_keys(
@@ -222,6 +565,8 @@ fn apply_with_keys(
     rotate_keys: bool,
     candidate: Option<Config>,
     revision: Option<&str>,
+    ops: &dyn HostOps,
+    inject_failure: Option<FailureStage>,
 ) -> Result<ApplyReport, ApplyError> {
     let _lock = store::lock_exclusive(&root.join(VAR_DIR))?;
     if let Some(revision) = revision
@@ -229,10 +574,13 @@ fn apply_with_keys(
     {
         return Err(ApplyError::StaleConfig);
     }
+
+    let old_config = Config::load(root).ok();
     let (config, previous_config) = match candidate {
         Some(config) => (config, Some(backup(root, CONFIG_REL, 0o640)?)),
         None => (Config::load(root)?, None),
     };
+
     let xray_bin = find_bin(root, "usr/local/bin/xray");
     let sb_bin = find_bin(root, "usr/local/bin/sing-box");
 
@@ -252,7 +600,7 @@ fn apply_with_keys(
     // Pre-flight check with real kernel binaries before touching any live config or service.
     preflight_kernels(root, &compiled, xray_bin.as_deref(), sb_bin.as_deref())?;
 
-    // Write immutable client generation (direct + optional precompiled Argo).
+    // Stage immutable client generation directory (current.json is NOT switched yet).
     let gen_id = random_hex(12)?;
     let gen_dir = root.join(VAR_DIR).join("generations").join(&gen_id);
     let files = write_client_bundle(&gen_dir, &compiled.clients)?;
@@ -274,81 +622,352 @@ fn apply_with_keys(
         config_fingerprint: Some(deployment_fingerprint(root, &config)),
     };
 
-    let backups = [
+    let mut backups = vec![
         backup(root, crate::secrets::SECRETS_REL, 0o600)?,
         backup(root, SERVE_AUTH_REL, 0o640)?,
         backup(root, CURRENT_REL, 0o640)?,
+        backup(root, XRAY_CONFIG_REL, 0o640)?,
+        backup(root, SINGBOX_CONFIG_REL, 0o640)?,
+        backup(root, UNIT_VSM_REL, 0o644)?,
+        backup(root, UNIT_XRAY_REL, 0o644)?,
+        backup(root, UNIT_SINGBOX_REL, 0o644)?,
+        backup(root, UNIT_CERT_RENEW_SVC_REL, 0o644)?,
+        backup(root, UNIT_CERT_RENEW_TIMER_REL, 0o644)?,
     ];
-    let previously_active = if previous_config.is_some() && root == Path::new("/") {
+    if let Some(prev_cfg) = previous_config {
+        backups.push(prev_cfg);
+    }
+
+    let live = ops.is_live() && root == Path::new("/");
+    let manage_services = live || ops.manage_in_sandbox();
+    let unit_snapshots: Vec<UnitSnapshot> = if manage_services {
         [
             "vps-sub-meter.service",
             "vps-sub-meter-xray.service",
             "vps-sub-meter-singbox.service",
+            "vps-sub-meter-cert-renew.timer",
         ]
         .into_iter()
-        .filter(|unit| is_active(unit))
-        .collect::<Vec<_>>()
+        .map(|unit| UnitSnapshot {
+            unit,
+            existed: ops.unit_exists(root, unit),
+            was_active: ops.is_active(unit),
+            was_enabled: ops.is_enabled(unit),
+        })
+        .collect()
     } else {
         Vec::new()
     };
-    let publish = || {
-        if previous_config.is_some() {
-            config.save(root)?;
+    let old_hy2 = old_config.as_ref().and_then(hy2_rule_spec);
+    let new_hy2 = hy2_rule_spec(&config);
+
+    let result = execute_differential_commit(
+        root,
+        &config,
+        old_config.as_ref(),
+        &secrets,
+        &previous,
+        &compiled,
+        &meta,
+        &backups,
+        old_hy2.as_ref(),
+        new_hy2.as_ref(),
+        ops,
+        manage_services,
+        inject_failure,
+    );
+
+    match result {
+        Ok((xray_restarted, singbox_restarted, serve_restarted, hy2_rules_updated)) => {
+            prune_old_generations(root, &gen_id);
+            let (firewall_warning, argo_warning) = if manage_services {
+                if live {
+                    ops.fix_permissions(&gen_dir);
+                }
+                let specs = collect_firewall_ports(&config);
+                (ops.sync_ufw(&specs), ops.refresh_argo(&config))
+            } else {
+                (None, None)
+            };
+            Ok(ApplyReport {
+                generation_id: gen_id,
+                direct_nodes: compiled.clients.direct_node_names.len(),
+                singbox_nodes: compiled.clients.singbox_node_names.len(),
+                xray_restarted,
+                singbox_restarted,
+                serve_restarted,
+                hy2_rules_updated,
+                argo_warning,
+                firewall_warning,
+            })
         }
-        if secrets != previous {
-            secrets.save(root)?;
-        }
-        let auth = ServeAuth {
-            token_sha256: secrets
-                .tokens
-                .iter()
-                .map(|t| store::hash_token(&t.token))
-                .collect(),
-        };
-        store::write_serve_auth(root, &auth)?;
-        commit_server_and_services(root, &config, &compiled, &meta)
-    };
-    let (xray_restarted, singbox_restarted) = match publish() {
-        Ok(result) => result,
         Err(error) => {
             let error = restore_files(&backups, error);
-            let error = if let Some(previous) = previous_config {
-                let error = restore_files(&[previous], error);
-                for unit in previously_active {
-                    if unit == "vps-sub-meter.service" || !is_active(unit) {
-                        let _ = systemctl(&["restart", unit]);
+            let error = if manage_services {
+                let mut err = error;
+                match old_hy2 {
+                    Some(ref spec) => {
+                        if let Err(e) = ops.apply_hy2(spec) {
+                            err = ApplyError::System(format!("{err}；恢复 Hy2 规则失败: {e}"));
+                        }
+                    }
+                    None => {
+                        let _ = ops.cleanup_hy2();
                     }
                 }
-                error
+                let _ = ops.systemctl(&["daemon-reload"]);
+                for snap in &unit_snapshots {
+                    if !snap.existed {
+                        let _ = ops.systemctl(&["disable", "--now", snap.unit]);
+                        continue;
+                    }
+                    if snap.was_enabled {
+                        let _ = ops.systemctl(&["enable", snap.unit]);
+                    } else {
+                        let _ = ops.systemctl(&["disable", snap.unit]);
+                    }
+                    if snap.was_active {
+                        if snap.unit == "vps-sub-meter.service" || !ops.is_active(snap.unit) {
+                            let _ = ops.systemctl(&["restart", snap.unit]);
+                        }
+                    } else if ops.is_active(snap.unit) {
+                        let _ = ops.systemctl(&["stop", snap.unit]);
+                    }
+                }
+                err
             } else {
                 error
             };
             if store::current_generation(root)
-                .is_ok_and(|generation| generation.is_none_or(|meta| meta.id != gen_id))
+                .is_ok_and(|generation| generation.is_none_or(|m| m.id != gen_id))
             {
                 let _ = fs::remove_dir_all(&gen_dir);
             }
-            return Err(error);
+            Err(error)
         }
-    };
+    }
+}
 
-    prune_old_generations(root, &gen_id);
-    let argo_warning = if root == Path::new("/") {
-        fix_live_permissions(&gen_dir);
-        sync_live_firewall(&config);
-        refresh_live_argo(&config)
+#[allow(clippy::too_many_arguments)]
+fn execute_differential_commit(
+    root: &Path,
+    config: &Config,
+    old_config: Option<&Config>,
+    secrets: &Secrets,
+    previous_secrets: &Secrets,
+    compiled: &CompiledDeployment,
+    meta: &GenerationMeta,
+    backups: &[FileBackup],
+    old_hy2: Option<&Hy2RuleSpec>,
+    new_hy2: Option<&Hy2RuleSpec>,
+    ops: &dyn HostOps,
+    manage_services: bool,
+    inject_failure: Option<FailureStage>,
+) -> Result<(bool, bool, bool, bool), ApplyError> {
+    let xray_json_changed =
+        backups[3].bytes.as_deref() != compiled.xray_server.as_deref().map(str::as_bytes);
+    let sb_json_changed =
+        backups[4].bytes.as_deref() != compiled.singbox_server.as_deref().map(str::as_bytes);
+    let vsm_unit_changed = backups[5].bytes.as_deref() != Some(UNIT_VSM.as_bytes());
+    let xray_unit_changed = backups[6].bytes.as_deref() != Some(UNIT_XRAY.as_bytes());
+    let sb_unit_next = render_singbox_unit(config);
+    let sb_unit_non_hy2_changed = backups[7]
+        .bytes
+        .as_deref()
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .is_none_or(|prev| strip_hy2_hooks(prev) != strip_hy2_hooks(&sb_unit_next));
+    let sb_unit_changed = backups[7].bytes.as_deref() != Some(sb_unit_next.as_bytes());
+
+    let xray_releases_https_port = !config.is_ip_mode()
+        && !config.xray_fronts_443()
+        && backups[3]
+            .bytes
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+            .is_some_and(|doc| {
+                doc["inbounds"].as_array().is_some_and(|inbounds| {
+                    inbounds.iter().any(|inbound| {
+                        inbound["tag"] == "sni-demux-443"
+                            && inbound["port"] == config.server.https_port
+                    })
+                })
+            });
+
+    if old_config.is_none_or(|old| old != config) {
+        config.save(root)?;
+    }
+    if secrets != previous_secrets {
+        secrets.save(root)?;
+    }
+    let auth = ServeAuth {
+        token_sha256: secrets
+            .tokens
+            .iter()
+            .map(|t| store::hash_token(&t.token))
+            .collect(),
+    };
+    store::write_serve_auth(root, &auth)?;
+
+    if let Some(doc) = &compiled.xray_server {
+        store::ensure_dir_mode(&root.join("etc/vps-sub-meter/xray"), 0o750)?;
+        store::write_atomic_preserving_owner(&root.join(XRAY_CONFIG_REL), doc.as_bytes(), 0o640)?;
+    }
+    if let Some(doc) = &compiled.singbox_server {
+        store::ensure_dir_mode(&root.join("etc/vps-sub-meter/sing-box"), 0o750)?;
+        store::write_atomic_preserving_owner(
+            &root.join(SINGBOX_CONFIG_REL),
+            doc.as_bytes(),
+            0o640,
+        )?;
+    }
+    write_systemd_units(root, config)?;
+
+    if !manage_services {
+        store::write_atomic_preserving_owner(
+            &root.join(CURRENT_REL),
+            &serde_json::to_vec_pretty(meta).unwrap(),
+            0o640,
+        )?;
+        return Ok((
+            xray_json_changed,
+            sb_json_changed,
+            false,
+            old_hy2 != new_hy2,
+        ));
+    }
+
+    if inject_failure == Some(FailureStage::BeforeServiceSwitch) {
+        return Err(ApplyError::System("注入失败: 服务切换前中止".into()));
+    }
+
+    if root == Path::new("/") {
+        ops.fix_permissions(&root.join(VAR_DIR).join("generations").join(&meta.id));
+    }
+
+    let any_unit_changed = vsm_unit_changed
+        || xray_unit_changed
+        || sb_unit_changed
+        || backups[8].bytes.as_deref() != Some(UNIT_CERT_RENEW_SERVICE.as_bytes())
+        || backups[9].bytes.as_deref() != Some(UNIT_CERT_RENEW_TIMER.as_bytes());
+    if any_unit_changed {
+        ops.systemctl(&["daemon-reload"])?;
+    }
+
+    if xray_releases_https_port && ops.is_active("vps-sub-meter-xray.service") {
+        ops.systemctl(&["stop", "vps-sub-meter-xray.service"])?;
+    }
+
+    // Reconcile vps-sub-meter.service only when listener/TLS/unit changed or service isn't active.
+    let serve_was_active = ops.is_active("vps-sub-meter.service");
+    let old_serve_pid = ops.main_pid("vps-sub-meter.service");
+    let serve_needs_restart =
+        !serve_was_active || vsm_unit_changed || serve_listener_or_tls_changed(old_config, config);
+    if !ops.is_enabled("vps-sub-meter.service") {
+        ops.systemctl(&["enable", "vps-sub-meter.service"])?;
+    }
+    let serve_restarted = if serve_needs_restart {
+        if serve_was_active {
+            ops.systemctl(&["restart", "vps-sub-meter.service"])?;
+        } else {
+            ops.systemctl(&["start", "vps-sub-meter.service"])?;
+        }
+        ops.verify_serve_ready(root, config, old_serve_pid, true)?;
+        true
     } else {
-        None
+        ops.verify_serve_ready(root, config, old_serve_pid, false)?;
+        false
     };
 
-    Ok(ApplyReport {
-        generation_id: gen_id,
-        direct_nodes: compiled.clients.direct_node_names.len(),
-        singbox_nodes: compiled.clients.singbox_node_names.len(),
+    // Reconcile Hy2 nftables rules independently of sing-box restart.
+    let hy2_spec_changed = old_hy2 != new_hy2;
+    let hy2_drifted = !ops.hy2_rule_matches(new_hy2);
+    let hy2_rules_updated = if hy2_spec_changed || hy2_drifted {
+        match new_hy2 {
+            Some(spec) => ops.apply_hy2(spec)?,
+            None => ops.cleanup_hy2()?,
+        }
+        true
+    } else {
+        false
+    };
+
+    // Reconcile Xray & sing-box units strictly on actual server/unit/active drift.
+    let xray_restarted = reconcile_core_unit(
+        ops,
+        root,
+        "vps-sub-meter-xray.service",
+        compiled.xray_server.is_some(),
+        xray_json_changed || xray_unit_changed,
+    )?;
+    let sb_restarted = reconcile_core_unit(
+        ops,
+        root,
+        "vps-sub-meter-singbox.service",
+        compiled.singbox_server.is_some(),
+        sb_json_changed || sb_unit_non_hy2_changed,
+    )?;
+
+    if !config.is_ip_mode() {
+        if !ops.is_active("vps-sub-meter-cert-renew.timer")
+            || !ops.is_enabled("vps-sub-meter-cert-renew.timer")
+        {
+            ops.systemctl(&["enable", "--now", "vps-sub-meter-cert-renew.timer"])?;
+        }
+    } else if ops.unit_exists(root, "vps-sub-meter-cert-renew.timer")
+        && (ops.is_active("vps-sub-meter-cert-renew.timer")
+            || ops.is_enabled("vps-sub-meter-cert-renew.timer"))
+    {
+        let _ = ops.systemctl(&["disable", "--now", "vps-sub-meter-cert-renew.timer"]);
+    }
+
+    if inject_failure == Some(FailureStage::AfterServiceSwitch) {
+        return Err(ApplyError::System("注入失败: 服务切换后验证中止".into()));
+    }
+
+    if inject_failure == Some(FailureStage::DuringGenerationPublish) {
+        return Err(ApplyError::System("注入失败: 批次发布失败".into()));
+    }
+
+    // Publish generation pointer only after all required services and listeners are verified ready.
+    store::write_atomic_preserving_owner(
+        &root.join(CURRENT_REL),
+        &serde_json::to_vec_pretty(meta).unwrap(),
+        0o640,
+    )?;
+
+    Ok((
         xray_restarted,
-        singbox_restarted,
-        argo_warning,
-    })
+        sb_restarted,
+        serve_restarted,
+        hy2_rules_updated,
+    ))
+}
+
+fn reconcile_core_unit(
+    ops: &dyn HostOps,
+    root: &Path,
+    unit: &str,
+    enabled: bool,
+    config_or_unit_changed: bool,
+) -> Result<bool, ApplyError> {
+    if enabled {
+        if !ops.is_enabled(unit) {
+            ops.systemctl(&["enable", unit])?;
+        }
+        let active = ops.is_active(unit);
+        if config_or_unit_changed || !active {
+            if active {
+                ops.systemctl(&["restart", unit])?;
+            } else {
+                ops.systemctl(&["start", unit])?;
+            }
+            ops.verify_unit_active(unit)?;
+            return Ok(true);
+        }
+    } else if ops.unit_exists(root, unit) && (ops.is_active(unit) || ops.is_enabled(unit)) {
+        let _ = ops.systemctl(&["disable", "--now", unit]);
+    }
+    Ok(false)
 }
 
 fn preflight_kernels(
@@ -473,157 +1092,6 @@ fn find_bin(root: &Path, rel: &str) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-fn commit_server_and_services(
-    root: &Path,
-    config: &Config,
-    compiled: &CompiledDeployment,
-    meta: &GenerationMeta,
-) -> Result<(bool, bool), ApplyError> {
-    let backups = [
-        backup(root, XRAY_CONFIG_REL, 0o640)?,
-        backup(root, SINGBOX_CONFIG_REL, 0o640)?,
-        backup(root, "etc/systemd/system/vps-sub-meter.service", 0o644)?,
-        backup(root, "etc/systemd/system/vps-sub-meter-xray.service", 0o644)?,
-        backup(
-            root,
-            "etc/systemd/system/vps-sub-meter-singbox.service",
-            0o644,
-        )?,
-        backup(
-            root,
-            "etc/systemd/system/vps-sub-meter-cert-renew.service",
-            0o644,
-        )?,
-        backup(
-            root,
-            "etc/systemd/system/vps-sub-meter-cert-renew.timer",
-            0o644,
-        )?,
-    ];
-    let xray_changed =
-        backups[0].bytes.as_deref() != compiled.xray_server.as_deref().map(str::as_bytes);
-    let sb_changed =
-        backups[1].bytes.as_deref() != compiled.singbox_server.as_deref().map(str::as_bytes);
-    let xray_releases_https_port = !config.is_ip_mode()
-        && !config.xray_fronts_443()
-        && backups[0]
-            .bytes
-            .as_deref()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
-            .is_some_and(|doc| {
-                doc["inbounds"].as_array().is_some_and(|inbounds| {
-                    inbounds.iter().any(|inbound| {
-                        inbound["tag"] == "sni-demux-443"
-                            && inbound["port"] == config.server.https_port
-                    })
-                })
-            });
-
-    let write_configs = || -> Result<(), ApplyError> {
-        if let Some(doc) = &compiled.xray_server {
-            store::ensure_dir_mode(&root.join("etc/vps-sub-meter/xray"), 0o750)?;
-            store::write_atomic_preserving_owner(
-                &root.join(XRAY_CONFIG_REL),
-                doc.as_bytes(),
-                0o640,
-            )?;
-        }
-        if let Some(doc) = &compiled.singbox_server {
-            store::ensure_dir_mode(&root.join("etc/vps-sub-meter/sing-box"), 0o750)?;
-            store::write_atomic_preserving_owner(
-                &root.join(SINGBOX_CONFIG_REL),
-                doc.as_bytes(),
-                0o640,
-            )?;
-        }
-        write_systemd_units(root, config)?;
-        store::write_atomic_preserving_owner(
-            &root.join(CURRENT_REL),
-            &serde_json::to_vec_pretty(meta).unwrap(),
-            0o640,
-        )?;
-        Ok(())
-    };
-    write_configs().map_err(|error| restore_files(&backups, error))?;
-
-    if root != Path::new("/") {
-        return Ok((xray_changed, sb_changed));
-    }
-
-    fix_live_permissions(&root.join(VAR_DIR).join("generations").join(&meta.id));
-    let apply_result = (|| -> Result<(bool, bool), ApplyError> {
-        systemctl(&["daemon-reload"])?;
-        if xray_releases_https_port && is_active("vps-sub-meter-xray.service") {
-            systemctl(&["stop", "vps-sub-meter-xray.service"])?;
-        }
-        systemctl(&["enable", "vps-sub-meter.service"])?;
-        if !is_active("vps-sub-meter.service") {
-            systemctl(&["start", "vps-sub-meter.service"])?;
-        } else {
-            systemctl(&["restart", "vps-sub-meter.service"])?;
-        }
-
-        let xr_restarted = reconcile_core_unit(
-            "vps-sub-meter-xray.service",
-            compiled.xray_server.is_some(),
-            xray_changed,
-        )?;
-        let sb_restarted = reconcile_core_unit(
-            "vps-sub-meter-singbox.service",
-            compiled.singbox_server.is_some(),
-            sb_changed,
-        )?;
-        if !config.is_ip_mode() {
-            systemctl(&["enable", "--now", "vps-sub-meter-cert-renew.timer"])?;
-        } else if unit_exists("vps-sub-meter-cert-renew.timer") {
-            let _ = systemctl(&["disable", "--now", "vps-sub-meter-cert-renew.timer"]);
-        }
-
-        // Brief health verification
-        std::thread::sleep(std::time::Duration::from_millis(800));
-        for (enabled, unit) in [
-            (true, "vps-sub-meter.service"),
-            (compiled.xray_server.is_some(), "vps-sub-meter-xray.service"),
-            (
-                compiled.singbox_server.is_some(),
-                "vps-sub-meter-singbox.service",
-            ),
-        ] {
-            if enabled && !is_active(unit) {
-                return Err(ApplyError::System(format!("{unit} 启动后未能保持活跃")));
-            }
-        }
-        Ok((xr_restarted, sb_restarted))
-    })();
-
-    apply_result.map_err(|error| {
-        let error = restore_files(&backups, error);
-        let _ = systemctl(&["daemon-reload"]);
-        for (backup, unit) in [
-            (&backups[0], "vps-sub-meter-xray.service"),
-            (&backups[1], "vps-sub-meter-singbox.service"),
-        ] {
-            if backup.bytes.is_some() {
-                let _ = systemctl(&["restart", unit]);
-            }
-        }
-        error
-    })
-}
-
-fn reconcile_core_unit(unit: &str, enabled: bool, changed: bool) -> Result<bool, ApplyError> {
-    if enabled {
-        systemctl(&["enable", unit])?;
-        if changed || !is_active(unit) {
-            systemctl(&["restart", unit])?;
-            return Ok(true);
-        }
-    } else if unit_exists(unit) {
-        let _ = systemctl(&["disable", "--now", unit]);
-    }
-    Ok(false)
-}
-
 pub fn write_systemd_units(root: &Path, config: &Config) -> Result<(), ApplyError> {
     let unit_dir = root.join("etc/systemd/system");
     fs::create_dir_all(&unit_dir)?;
@@ -639,18 +1107,7 @@ pub fn write_systemd_units(root: &Path, config: &Config) -> Result<(), ApplyErro
         0o644,
     )?;
 
-    let hop_hooks = if config.nodes.hysteria2_hop.enabled
-        && let Ok(Some((start, end))) = config.parse_hop_range()
-    {
-        format!(
-            "ExecStartPre=+/usr/local/lib/vps-sub-meter/net.sh apply-hy2 {} {}-{} {}\n\
-             ExecStopPost=+/usr/local/lib/vps-sub-meter/net.sh cleanup-hy2\n",
-            config.interface, start, end, config.nodes.hysteria2_hop.port
-        )
-    } else {
-        "ExecStartPre=+/usr/local/lib/vps-sub-meter/net.sh cleanup-hy2\n".to_owned()
-    };
-    let sb_unit = UNIT_SINGBOX.replace("{{HY2_HOOKS}}", &hop_hooks);
+    let sb_unit = render_singbox_unit(config);
     store::write_atomic(
         &unit_dir.join("vps-sub-meter-singbox.service"),
         sb_unit.as_bytes(),
@@ -785,56 +1242,6 @@ pub(crate) fn collect_firewall_ports(config: &Config) -> Vec<String> {
     specs
 }
 
-fn sync_live_firewall(config: &Config) {
-    let helper = Path::new("/usr/local/lib/vps-sub-meter/net.sh");
-    if !helper.is_file() {
-        return;
-    }
-    let specs = collect_firewall_ports(config);
-    if !specs.is_empty() {
-        let _ = Command::new(helper).arg("sync-ufw").args(&specs).status();
-    }
-}
-
-fn refresh_live_argo(config: &Config) -> Option<String> {
-    let helper = Path::new("/usr/local/lib/vps-sub-meter/argo.sh");
-    if config.argo.enabled
-        && helper.is_file()
-        && !Command::new(helper)
-            .arg("refresh")
-            .status()
-            .is_ok_and(|status| status.success())
-    {
-        let warning = "Argo 回源规则更新失败，请检查隧道配置与 Cloudflared 服务".to_owned();
-        eprintln!("{warning}");
-        return Some(warning);
-    }
-    None
-}
-
-fn systemctl(args: &[&str]) -> Result<(), ApplyError> {
-    let status = Command::new("systemctl").args(args).status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(ApplyError::System(format!(
-            "systemctl {} 失败",
-            args.join(" ")
-        )))
-    }
-}
-
-fn is_active(unit: &str) -> bool {
-    Command::new("systemctl")
-        .args(["is-active", "--quiet", unit])
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-fn unit_exists(unit: &str) -> bool {
-    Path::new("/etc/systemd/system").join(unit).exists()
-}
-
 fn prune_old_generations(root: &Path, keep_id: &str) {
     let dir = root.join(VAR_DIR).join("generations");
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -861,6 +1268,219 @@ fn prune_old_generations(root: &Path, keep_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    struct FakeHostOps {
+        active: RefCell<BTreeMap<String, bool>>,
+        enabled: RefCell<BTreeMap<String, bool>>,
+        pids: RefCell<BTreeMap<String, u32>>,
+        hy2: RefCell<Option<Hy2RuleSpec>>,
+        calls: RefCell<Vec<String>>,
+        ufw_warning: Option<String>,
+    }
+
+    impl FakeHostOps {
+        fn new() -> Self {
+            Self {
+                active: RefCell::new(BTreeMap::new()),
+                enabled: RefCell::new(BTreeMap::new()),
+                pids: RefCell::new(BTreeMap::new()),
+                hy2: RefCell::new(None),
+                calls: RefCell::new(Vec::new()),
+                ufw_warning: None,
+            }
+        }
+    }
+
+    impl HostOps for FakeHostOps {
+        fn is_live(&self) -> bool {
+            false
+        }
+        fn manage_in_sandbox(&self) -> bool {
+            true
+        }
+        fn systemctl(&self, args: &[&str]) -> Result<(), ApplyError> {
+            self.calls
+                .borrow_mut()
+                .push(format!("systemctl {}", args.join(" ")));
+            let cmd = args.first().copied().unwrap_or("");
+            if cmd == "enable" {
+                let mut idx = 1;
+                let mut start_now = false;
+                if args.get(1) == Some(&"--now") {
+                    start_now = true;
+                    idx = 2;
+                }
+                if let Some(u) = args.get(idx) {
+                    self.enabled.borrow_mut().insert((*u).to_owned(), true);
+                    if start_now {
+                        self.active.borrow_mut().insert((*u).to_owned(), true);
+                    }
+                }
+            } else if cmd == "disable" {
+                let mut idx = 1;
+                let mut stop_now = false;
+                if args.get(1) == Some(&"--now") {
+                    stop_now = true;
+                    idx = 2;
+                }
+                if let Some(u) = args.get(idx) {
+                    self.enabled.borrow_mut().insert((*u).to_owned(), false);
+                    if stop_now {
+                        self.active.borrow_mut().insert((*u).to_owned(), false);
+                    }
+                }
+            } else if cmd == "start" || cmd == "restart" {
+                if let Some(u) = args.get(1) {
+                    self.active.borrow_mut().insert((*u).to_owned(), true);
+                    let next_pid = self.pids.borrow().get(*u).copied().unwrap_or(100) + 1;
+                    self.pids.borrow_mut().insert((*u).to_owned(), next_pid);
+                }
+            } else if cmd == "stop"
+                && let Some(u) = args.get(1)
+            {
+                self.active.borrow_mut().insert((*u).to_owned(), false);
+            }
+            Ok(())
+        }
+        fn is_active(&self, unit: &str) -> bool {
+            *self.active.borrow().get(unit).unwrap_or(&false)
+        }
+        fn is_enabled(&self, unit: &str) -> bool {
+            *self.enabled.borrow().get(unit).unwrap_or(&false)
+        }
+        fn unit_exists(&self, root: &Path, unit: &str) -> bool {
+            root.join("etc/systemd/system").join(unit).exists()
+        }
+        fn main_pid(&self, unit: &str) -> Option<u32> {
+            self.pids.borrow().get(unit).copied()
+        }
+        fn apply_hy2(&self, spec: &Hy2RuleSpec) -> Result<(), ApplyError> {
+            self.calls
+                .borrow_mut()
+                .push(format!("apply-hy2 {} {}", spec.range, spec.target_port));
+            *self.hy2.borrow_mut() = Some(spec.clone());
+            Ok(())
+        }
+        fn cleanup_hy2(&self) -> Result<(), ApplyError> {
+            self.calls.borrow_mut().push("cleanup-hy2".into());
+            *self.hy2.borrow_mut() = None;
+            Ok(())
+        }
+        fn hy2_rule_matches(&self, expected: Option<&Hy2RuleSpec>) -> bool {
+            self.hy2.borrow().as_ref() == expected
+        }
+        fn sync_ufw(&self, _specs: &[String]) -> Option<String> {
+            self.ufw_warning.clone()
+        }
+        fn refresh_argo(&self, _config: &Config) -> Option<String> {
+            None
+        }
+        fn fix_permissions(&self, _gen_dir: &Path) {}
+        fn verify_serve_ready(
+            &self,
+            _root: &Path,
+            _config: &Config,
+            _old_pid: Option<u32>,
+            _restarted: bool,
+        ) -> Result<(), ApplyError> {
+            Ok(())
+        }
+        fn verify_unit_active(&self, unit: &str) -> Result<(), ApplyError> {
+            if self.is_active(unit) {
+                Ok(())
+            } else {
+                Err(ApplyError::System(format!("{unit} inactive")))
+            }
+        }
+    }
+
+    #[test]
+    fn differential_apply_avoids_restarts_on_template_edit_and_updates_hy2_rules_without_restarting_singbox()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cfg = Config {
+            domain: "sub.example.com".into(),
+            public_ip: "203.0.113.10".into(),
+            ..crate::config::test_defaults()
+        };
+        cfg.save(root).unwrap();
+        crate::test_secrets::fixture(&cfg).save(root).unwrap();
+
+        let mut ops = FakeHostOps::new();
+        ops.ufw_warning = Some("UFW 规则同步失败: mock error".into());
+        let rep1 = apply_with_ops(root, None, None, &ops, None).unwrap();
+        assert!(rep1.serve_restarted);
+        assert!(rep1.xray_restarted);
+        assert!(rep1.singbox_restarted);
+        assert!(rep1.hy2_rules_updated);
+        assert_eq!(
+            rep1.firewall_warning.as_deref(),
+            Some("UFW 规则同步失败: mock error")
+        );
+
+        // 1. Editing only client template: new generation publishes with ZERO service restarts!
+        ops.calls.borrow_mut().clear();
+        let tpl_dir = root.join("etc/vps-sub-meter/templates");
+        fs::create_dir_all(&tpl_dir).unwrap();
+        fs::write(
+            tpl_dir.join("mihomo.yaml"),
+            include_str!("../templates/mihomo.yaml")
+                .replace("mixed-port: 7890", "mixed-port: 7891"),
+        )
+        .unwrap();
+        let rep2 = apply_with_ops(root, None, None, &ops, None).unwrap();
+        assert_ne!(rep2.generation_id, rep1.generation_id);
+        assert!(!rep2.serve_restarted);
+        assert!(!rep2.xray_restarted);
+        assert!(!rep2.singbox_restarted);
+        assert!(!rep2.hy2_rules_updated);
+
+        // 2. Editing only Hy2 hop_range: updates nft rules and unit without restarting sing-box!
+        ops.calls.borrow_mut().clear();
+        let mut hy2_cfg = cfg.clone();
+        hy2_cfg.nodes.hysteria2_hop.hop_range = Some("31000-35000".into());
+        let rep3 = apply_with_ops(root, Some(hy2_cfg.clone()), None, &ops, None).unwrap();
+        assert!(rep3.hy2_rules_updated);
+        assert!(!rep3.singbox_restarted);
+        assert!(!rep3.xray_restarted);
+        assert!(!rep3.serve_restarted);
+        assert_eq!(ops.hy2.borrow().as_ref().unwrap().range, "31000-35000");
+
+        // 3. Runtime drift (e.g. sing-box stopped + hy2 nft table wiped): repeat apply heals both!
+        ops.active
+            .borrow_mut()
+            .insert("vps-sub-meter-singbox.service".into(), false);
+        *ops.hy2.borrow_mut() = None;
+        let rep4 = apply_with_ops(root, None, None, &ops, None).unwrap();
+        assert!(rep4.singbox_restarted);
+        assert!(rep4.hy2_rules_updated);
+        assert!(ops.is_active("vps-sub-meter-singbox.service"));
+        assert_eq!(ops.hy2.borrow().as_ref().unwrap().range, "31000-35000");
+
+        // 4. Failures during service switch or generation publish roll back files, Hy2 rules, and active/disabled states!
+        let mut broken_cfg = hy2_cfg.clone();
+        broken_cfg.nodes.hysteria2_hop.hop_range = Some("32000-35000".into());
+        broken_cfg.nodes.anytls_tcp.port = 24443;
+        for stage in [
+            FailureStage::AfterServiceSwitch,
+            FailureStage::DuringGenerationPublish,
+        ] {
+            let err = apply_with_ops(root, Some(broken_cfg.clone()), None, &ops, Some(stage))
+                .unwrap_err();
+            assert!(!err.to_string().is_empty());
+            assert_eq!(Config::load(root).unwrap(), hy2_cfg);
+            assert_eq!(ops.hy2.borrow().as_ref().unwrap().range, "31000-35000");
+            assert_eq!(
+                store::current_generation(root).unwrap().unwrap().id,
+                rep4.generation_id
+            );
+            assert!(ops.is_active("vps-sub-meter.service"));
+            assert!(ops.is_active("vps-sub-meter-singbox.service"));
+        }
+    }
 
     #[test]
     fn apply_all_generates_sanitized_runtime_files_and_systemd_units_in_sandbox() {

@@ -15,6 +15,7 @@ use std::fs::{self, File};
 use std::io::BufReader;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::net::TcpListener;
@@ -211,100 +212,129 @@ enum LoopMode {
     },
 }
 
-pub async fn run_server(root: PathBuf) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub const SERVE_READY_REL: &str = "var/lib/vps-sub-meter/serve-ready.json";
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ServeReady {
+    pub pid: u32,
+    pub started_at: i64,
+    pub listeners: Vec<String>,
+    pub tls_ready: bool,
+}
+
+pub struct BoundServer {
+    root: PathBuf,
+    config: Config,
+    bound_addrs: Vec<String>,
+    listeners: BoundListeners,
+    tls_ready: bool,
+    tls_rx: Option<watch::Receiver<Option<Arc<rustls::ServerConfig>>>>,
+    tls_tx: Option<watch::Sender<Option<Arc<rustls::ServerConfig>>>>,
+}
+
+enum BoundListeners {
+    Ip(TcpListener),
+    Domain {
+        acme: TcpListener,
+        primary: TcpListener,
+        extra: Option<TcpListener>,
+    },
+}
+
+pub async fn bind_server(
+    root: PathBuf,
+) -> Result<BoundServer, Box<dyn std::error::Error + Send + Sync>> {
     let config = Config::load(&root)?;
-    let _ = traffic::checkpoint_current(&root);
-
-    let budget = Arc::new(Mutex::new(IpBudget::new()));
-    let mut handles = Vec::new();
-
-    // Background traffic checkpoint every 60s
-    let ckpt_root = root.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            let _ = traffic::checkpoint_current(&ckpt_root);
-        }
-    });
-
+    let mut bound_addrs = Vec::new();
     if config.is_ip_mode() {
         let addr: SocketAddr = ([0, 0, 0, 0], config.server.http_fallback_port).into();
         let listener = TcpListener::bind(addr).await?;
-        eprintln!("vps-sub-meter listening HTTP fallback on {addr}");
-        let state = AppState::new(
-            root.clone(),
-            ListenerKind::FallbackHttp,
-            Arc::clone(&budget),
-        );
-        handles.push(tokio::spawn(accept_loop(
-            listener,
-            LoopMode::Http { state },
-            true,
-        )));
-    } else {
-        // ACME HTTP-01 listener
-        let acme_addr: SocketAddr = ([0, 0, 0, 0], config.server.acme_port).into();
-        let acme_listener = TcpListener::bind(acme_addr).await?;
-        eprintln!("vps-sub-meter listening ACME HTTP on {acme_addr}");
-        handles.push(tokio::spawn(accept_loop(
-            acme_listener,
-            LoopMode::Acme { root: root.clone() },
-            true,
-        )));
-
-        // TLS reloader
-        let (tls_tx, tls_rx) = watch::channel(None);
-        let tls_root = root.clone();
-        let tls_sni = config.tls_sni().to_owned();
-        tokio::spawn(async move {
-            watch_tls_material(tls_root, tls_sni, tls_tx).await;
+        bound_addrs.push(listener.local_addr()?.to_string());
+        return Ok(BoundServer {
+            root,
+            config,
+            bound_addrs,
+            listeners: BoundListeners::Ip(listener),
+            tls_ready: false,
+            tls_rx: None,
+            tls_tx: None,
         });
-
-        // Primary HTTPS listener (loopback when Xray fronts 443, else 0.0.0.0:https_port)
-        let primary_addr: SocketAddr = if config.xray_fronts_443() {
-            ([127, 0, 0, 1], config.server.loopback_https_port).into()
-        } else {
-            ([0, 0, 0, 0], config.server.https_port).into()
-        };
-        let primary_listener = TcpListener::bind(primary_addr).await?;
-        eprintln!("vps-sub-meter listening HTTPS on {primary_addr}");
-        let primary_state =
-            AppState::new(root.clone(), ListenerKind::DirectHttps, Arc::clone(&budget));
-        handles.push(tokio::spawn(accept_loop(
-            primary_listener,
-            LoopMode::Https {
-                state: primary_state,
-                tls_rx: tls_rx.clone(),
-            },
-            !config.xray_fronts_443(),
-        )));
-
-        // Optional extra HTTPS port (e.g. 8443 compatibility during migration)
-        if let Some(extra) = config.server.extra_https_port {
-            let extra_addr: SocketAddr = ([0, 0, 0, 0], extra).into();
-            let extra_listener = TcpListener::bind(extra_addr).await?;
-            eprintln!("vps-sub-meter listening extra HTTPS on {extra_addr}");
-            let extra_state =
-                AppState::new(root.clone(), ListenerKind::DirectHttps, Arc::clone(&budget));
-            handles.push(tokio::spawn(accept_loop(
-                extra_listener,
-                LoopMode::Https {
-                    state: extra_state,
-                    tls_rx,
-                },
-                true,
-            )));
-        }
     }
 
-    // Native Cloudflare Argo loopback HTTP listener
+    let acme_addr: SocketAddr = ([0, 0, 0, 0], config.server.acme_port).into();
+    let acme_listener = TcpListener::bind(acme_addr).await?;
+    bound_addrs.push(acme_listener.local_addr()?.to_string());
+
+    let primary_addr: SocketAddr = if config.xray_fronts_443() {
+        ([127, 0, 0, 1], config.server.loopback_https_port).into()
+    } else {
+        ([0, 0, 0, 0], config.server.https_port).into()
+    };
+    let primary_listener = TcpListener::bind(primary_addr).await?;
+    bound_addrs.push(primary_listener.local_addr()?.to_string());
+
+    let extra_listener = if let Some(extra) = config.server.extra_https_port {
+        let extra_addr: SocketAddr = ([0, 0, 0, 0], extra).into();
+        let l = TcpListener::bind(extra_addr).await?;
+        bound_addrs.push(l.local_addr()?.to_string());
+        Some(l)
+    } else {
+        None
+    };
+
+    let cert_dir = root
+        .join("var/lib/vps-sub-meter/certificates")
+        .join(config.tls_sni());
+    let initial_tls = load_rustls_config(
+        &cert_dir.join("fullchain.pem"),
+        &cert_dir.join("privkey.pem"),
+    )
+    .ok()
+    .map(Arc::new);
+    let tls_ready = initial_tls.is_some();
+    let (tls_tx, tls_rx) = watch::channel(initial_tls);
+
+    Ok(BoundServer {
+        root,
+        config,
+        bound_addrs,
+        listeners: BoundListeners::Domain {
+            acme: acme_listener,
+            primary: primary_listener,
+            extra: extra_listener,
+        },
+        tls_ready,
+        tls_rx: Some(tls_rx),
+        tls_tx: Some(tls_tx),
+    })
+}
+
+pub async fn run_server(root: PathBuf) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let bound = bind_server(root).await?;
+    run_bound_server(bound).await
+}
+
+async fn run_bound_server(
+    mut bound: BoundServer,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let root = bound.root.clone();
+    let config = bound.config.clone();
+    let budget = Arc::new(Mutex::new(IpBudget::new()));
+    let mut handles = Vec::new();
+
+    // Native Cloudflare Argo loopback HTTP listener (bind before signaling ready)
     if config.argo.enabled {
         let argo_addr: SocketAddr = ([127, 0, 0, 1], config.argo.loopback_sub_port).into();
         let argo_listener = TcpListener::bind(argo_addr).await?;
+        bound
+            .bound_addrs
+            .push(argo_listener.local_addr()?.to_string());
         eprintln!("vps-sub-meter listening Argo loopback HTTP on {argo_addr}");
-        let argo_state = AppState::new(root, ListenerKind::ArgoLoopback, budget);
+        let argo_state = AppState::new(
+            root.clone(),
+            ListenerKind::ArgoLoopback,
+            Arc::clone(&budget),
+        );
         handles.push(tokio::spawn(accept_loop(
             argo_listener,
             LoopMode::Http { state: argo_state },
@@ -312,11 +342,145 @@ pub async fn run_server(root: PathBuf) -> Result<(), Box<dyn std::error::Error +
         )));
     }
 
+    match bound.listeners {
+        BoundListeners::Ip(listener) => {
+            eprintln!(
+                "vps-sub-meter listening HTTP fallback on {}",
+                listener.local_addr()?
+            );
+            let state = AppState::new(
+                root.clone(),
+                ListenerKind::FallbackHttp,
+                Arc::clone(&budget),
+            );
+            handles.push(tokio::spawn(accept_loop(
+                listener,
+                LoopMode::Http { state },
+                true,
+            )));
+        }
+        BoundListeners::Domain {
+            acme,
+            primary,
+            extra,
+        } => {
+            eprintln!(
+                "vps-sub-meter listening ACME HTTP on {}",
+                acme.local_addr()?
+            );
+            handles.push(tokio::spawn(accept_loop(
+                acme,
+                LoopMode::Acme { root: root.clone() },
+                true,
+            )));
+
+            let tls_rx = bound.tls_rx.take().expect("tls_rx initialized");
+            let tls_tx = bound.tls_tx.take().expect("tls_tx initialized");
+            let tls_root = root.clone();
+            let tls_sni = config.tls_sni().to_owned();
+            tokio::spawn(async move {
+                watch_tls_material(tls_root, tls_sni, tls_tx).await;
+            });
+
+            eprintln!("vps-sub-meter listening HTTPS on {}", primary.local_addr()?);
+            let primary_state =
+                AppState::new(root.clone(), ListenerKind::DirectHttps, Arc::clone(&budget));
+            handles.push(tokio::spawn(accept_loop(
+                primary,
+                LoopMode::Https {
+                    state: primary_state,
+                    tls_rx: tls_rx.clone(),
+                },
+                !config.xray_fronts_443(),
+            )));
+
+            if let Some(extra_listener) = extra {
+                eprintln!(
+                    "vps-sub-meter listening extra HTTPS on {}",
+                    extra_listener.local_addr()?
+                );
+                let extra_state =
+                    AppState::new(root.clone(), ListenerKind::DirectHttps, Arc::clone(&budget));
+                handles.push(tokio::spawn(accept_loop(
+                    extra_listener,
+                    LoopMode::Https {
+                        state: extra_state,
+                        tls_rx,
+                    },
+                    true,
+                )));
+            }
+        }
+    }
+
+    // All required listeners are now bound and accepting; record readiness and notify systemd.
+    let ready_doc = ServeReady {
+        pid: std::process::id(),
+        started_at: chrono::Utc::now().timestamp(),
+        listeners: bound.bound_addrs,
+        tls_ready: bound.tls_ready,
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&ready_doc) {
+        let _ = store::write_atomic(&root.join(SERVE_READY_REL), &bytes, 0o640);
+    }
+    notify_systemd_ready();
+
+    // Offload initial + periodic traffic checkpoints to a blocking task so the listener startup
+    // path and HTTP accept loop never stall on `.operation.lock`.
+    let ckpt_root = root.clone();
+    let ckpt_busy = Arc::new(AtomicBool::new(false));
+    let spawn_checkpoint = move |root_path: PathBuf, busy: Arc<AtomicBool>| {
+        if busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            tokio::task::spawn_blocking(move || {
+                let _ = traffic::checkpoint_current(&root_path);
+                busy.store(false, Ordering::Release);
+            });
+        }
+    };
+    spawn_checkpoint(ckpt_root.clone(), Arc::clone(&ckpt_busy));
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            spawn_checkpoint(ckpt_root.clone(), Arc::clone(&ckpt_busy));
+        }
+    });
+
     for h in handles {
         let _ = h.await;
     }
     Ok(())
 }
+
+#[cfg(unix)]
+fn notify_systemd_ready() {
+    let Some(sock) = std::env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    let raw = sock.to_string_lossy();
+    if raw.is_empty() {
+        return;
+    }
+    let Ok(dgram) = std::os::unix::net::UnixDatagram::unbound() else {
+        return;
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(name) = raw.strip_prefix('@') {
+        use std::os::linux::net::SocketAddrExt;
+        if let Ok(addr) = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()) {
+            let _ = dgram.send_to_addr(b"READY=1", &addr);
+        }
+        return;
+    }
+    let _ = dgram.send_to(b"READY=1", Path::new(raw.as_ref()));
+}
+
+#[cfg(not(unix))]
+fn notify_systemd_ready() {}
 
 async fn accept_loop(listener: TcpListener, mode: LoopMode, per_peer: bool) {
     let limits = ConnectionLimits::new(per_peer);
@@ -1301,5 +1465,32 @@ mod tests {
             true,
         );
         assert!(literal_html.contains("<h1>Title {{USED}} {{URI_ESCAPED}}</h1>"));
+    }
+
+    #[tokio::test]
+    async fn bind_server_fails_immediately_when_expected_port_is_occupied_even_under_operation_lock()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Hold operation lock (simulates `vsm apply` waiting for serve readiness)
+        let _op_lock = store::lock_exclusive(&root.join(crate::config::VAR_DIR)).unwrap();
+
+        // Occupy a random local TCP port on 0.0.0.0 and configure HTTP fallback to use it
+        let occupied = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+        let mut cfg = Config {
+            domain: String::new(),
+            public_ip: "203.0.113.10".into(),
+            ..crate::config::test_defaults()
+        };
+        cfg.server.http_fallback_port = occupied_port;
+        cfg.save(root).unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), run_server(root.to_path_buf()))
+            .await
+            .expect("run_server must not block on operation lock before binding");
+        assert!(result.is_err());
+        assert!(!root.join(SERVE_READY_REL).exists());
     }
 }
