@@ -243,6 +243,156 @@ password = "tuic_pw_example"
             )
             self.assertEqual(json.loads(raw.stdout), {"generation": "v2", "migrated": False})
 
+    def test_interrupted_sbctl_migration_resumes_without_clobbering_or_double_counting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "etc/sbctl").mkdir(parents=True)
+            (root / "var/lib/sbctl").mkdir(parents=True)
+            (root / "sys/class/net/eth0/statistics").mkdir(parents=True)
+            (root / "proc/sys/kernel/random").mkdir(parents=True)
+            (root / "etc/sbctl/config.toml").write_text(
+                """
+subscription_mode = "direct"
+subscription_host = "203.0.113.10"
+interface = "eth0"
+subscription_credential = "active_primary_token_1234567890"
+
+[vless_reality]
+listen_port = 24443
+uuid = "11111111-2222-3333-4444-555555555555"
+private_key = "priv_test_key"
+public_key = "pub_test_key"
+short_id = "01020304"
+""",
+                encoding="utf-8",
+            )
+            (root / "proc/sys/kernel/random/boot_id").write_text("boot-resume\n", encoding="utf-8")
+            (root / "sys/class/net/eth0/statistics/rx_bytes").write_text("2000", encoding="utf-8")
+            (root / "sys/class/net/eth0/statistics/tx_bytes").write_text("4000", encoding="utf-8")
+            (root / "var/lib/sbctl/state.json").write_text(
+                json.dumps(
+                    {
+                        "boot_id": "boot-resume",
+                        "baseline_rx": 1000,
+                        "baseline_tx": 1000,
+                        "accumulated_rx": 5000,
+                        "accumulated_tx": 8000,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1) Fail right after config_written (simulates partial config.toml without current.json or secrets)
+            with self.assertRaises(RuntimeError):
+                run_migration(root, check_only=False, fail_after_stage="config_written")
+            self.assertTrue((root / "etc/vps-sub-meter/config.toml").is_file())
+            self.assertFalse((root / "etc/vps-sub-meter/secrets.json").is_file())
+            self.assertEqual(MOD_MIGRATE["detect_generation"](root), "sbctl")
+
+            # Also verify upgrade.sh detect_local_generation matches sbctl in this half-migrated state
+            upgrade_sh = str(Path(__file__).with_name("upgrade.sh").resolve())
+            if len(upgrade_sh) >= 2 and upgrade_sh[1] == ":":
+                upgrade_sh_b = f"/mnt/{upgrade_sh[0].lower()}" + upgrade_sh[2:].replace("\\", "/")
+            else:
+                upgrade_sh_b = upgrade_sh.replace("\\", "/")
+            root_str = str(root.resolve())
+            if len(root_str) >= 2 and root_str[1] == ":":
+                root_b = f"/mnt/{root_str[0].lower()}" + root_str[2:].replace("\\", "/")
+            else:
+                root_b = root_str.replace("\\", "/")
+            det = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", f"VSM_UPGRADE_SOURCE_ONLY=1 source '{upgrade_sh_b}'; detect_local_generation '{root_b}'"],
+                capture_output=True,
+            )
+            self.assertEqual(det.returncode, 0)
+            self.assertEqual(det.stdout.decode("utf-8", errors="replace").strip(), "sbctl")
+
+            # 2) Resume and fail right after secrets_written (traffic-state.json still missing)
+            with self.assertRaises(RuntimeError):
+                run_migration(root, check_only=False, fail_after_stage="secrets_written")
+            sec_path = root / "etc/vps-sub-meter/secrets.json"
+            self.assertTrue(sec_path.is_file())
+            sec_before = json.loads(sec_path.read_text(encoding="utf-8"))
+            self.assertFalse((root / "var/lib/vps-sub-meter/traffic-state.json").is_file())
+
+            # 3) Resume to completion; secrets must remain identical and traffic written once
+            res = run_migration(root, check_only=False)
+            self.assertTrue(res["migrated"])
+            sec_after = json.loads(sec_path.read_text(encoding="utf-8"))
+            self.assertEqual(sec_before, sec_after)
+            tx1 = json.loads((root / "var/lib/vps-sub-meter/traffic-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(tx1["accumulated_rx"], 6000)
+            self.assertEqual(tx1["accumulated_tx"], 11000)
+
+            # 4) Running migration again is a no-op (stage=completed -> v2) and never double-counts
+            res_twice = run_migration(root, check_only=False)
+            self.assertEqual(res_twice, {"generation": "v2", "migrated": False})
+            tx2 = json.loads((root / "var/lib/vps-sub-meter/traffic-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(tx2, tx1)
+
+    def test_verified_backup_fails_cleanly_and_protects_shared_caddy(self):
+        upgrade_sh = str(Path(__file__).with_name("upgrade.sh").resolve())
+        if len(upgrade_sh) >= 2 and upgrade_sh[1] == ":":
+            upgrade_sh_b = f"/mnt/{upgrade_sh[0].lower()}" + upgrade_sh[2:].replace("\\", "/")
+        else:
+            upgrade_sh_b = upgrade_sh.replace("\\", "/")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "etc/vps-sub-meter").mkdir(parents=True)
+            (root / "etc/vps-sub-meter/config.toml").write_text('domain = "sub.example.com"\n', encoding="utf-8")
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            (fake_bin / "tar").write_text("#!/usr/bin/env bash\nexit 2\n", encoding="utf-8", newline="\n")
+            root_str = str(root.resolve())
+            root_b = f"/mnt/{root_str[0].lower()}" + root_str[2:].replace("\\", "/") if len(root_str) >= 2 and root_str[1] == ":" else root_str.replace("\\", "/")
+            fake_b = f"{root_b}/bin"
+            backup_path = f"{root_b}/root/out.tar.gz"
+            res = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f"chmod +x '{fake_b}/tar'; export PATH='{fake_b}':\"$PATH\"; VSM_UPGRADE_SOURCE_ONLY=1 source '{upgrade_sh_b}'; create_verified_backup '{root_b}' '{backup_path}'",
+                ],
+                capture_output=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertFalse((root / "root/out.tar.gz").exists())
+
+            # Real tar succeeds and passes verification
+            res_ok = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f"VSM_UPGRADE_SOURCE_ONLY=1 source '{upgrade_sh_b}'; create_verified_backup '{root_b}' '{backup_path}'",
+                ],
+                capture_output=True,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr.decode("utf-8", errors="replace"))
+            self.assertTrue((root / "root/out.tar.gz").is_file())
+
+            # Shared Caddy detection: single-domain vs multi-domain Caddyfile
+            caddy_single = root / "Caddyfile.single"
+            caddy_single.write_text("sub.example.com {\n  reverse_proxy 127.0.0.1:8080\n}\n", encoding="utf-8")
+            caddy_shared = root / "Caddyfile.shared"
+            caddy_shared.write_text(
+                "sub.example.com {\n  reverse_proxy 127.0.0.1:8080\n}\nblog.example.com {\n  file_server\n}\n",
+                encoding="utf-8",
+            )
+            res_single = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", f"VSM_UPGRADE_SOURCE_ONLY=1 source '{upgrade_sh_b}'; caddy_is_shared '{root_b}/Caddyfile.single' 'sub.example.com'"],
+                capture_output=True,
+            )
+            self.assertNotEqual(res_single.returncode, 0)
+            res_shared = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", f"VSM_UPGRADE_SOURCE_ONLY=1 source '{upgrade_sh_b}'; caddy_is_shared '{root_b}/Caddyfile.shared' 'sub.example.com'"],
+                capture_output=True,
+            )
+            self.assertEqual(res_shared.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

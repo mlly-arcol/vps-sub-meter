@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Universal idempotent state & configuration migrator for vps-sub-meter.
 
-Supports upgrading from ALL historical deployments:
+Supports upgrading from ALL historical deployments with resumable stages:
   1. Gen 1 (`sub-srv` + `sing-box-yg` / Caddy on `main` & `v2`):
      /etc/sub-srv/config.conf + /var/lib/subsrv/tx_state.json
   2. Gen 2 (`sbctl` v0.0.1..v0.0.28 on `dev`, plus optional hybrid PQC/Argo):
@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -39,6 +40,9 @@ try:
 except ImportError:  # Windows unit tests
     grp = None  # type: ignore[assignment]
     pwd = None  # type: ignore[assignment]
+
+
+MIGRATION_STATE_REL = "var/lib/vps-sub-meter/migration-state.json"
 
 
 def toml_escape(value: str) -> str:
@@ -100,7 +104,6 @@ def parse_simple_toml(text: str) -> dict:
         idx += 1
         if not line:
             continue
-        # Handle multi-line array values
         while (
             "=" in line
             and line.split("=", 1)[1].lstrip().startswith("[")
@@ -303,6 +306,27 @@ def live_ids(root: Path) -> tuple[tuple[int, int] | None, int | None]:
         return None, None
 
 
+def load_migration_state(root: Path) -> dict | None:
+    path = root / MIGRATION_STATE_REL
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def save_migration_state(root: Path, state: dict, uid: int | None, gid: int | None) -> None:
+    write_atomic(
+        root / MIGRATION_STATE_REL,
+        (json.dumps(state, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+        0o640,
+        uid=uid,
+        gid=gid,
+    )
+
+
 def render_config_toml(
     *,
     profile_name: str,
@@ -419,17 +443,52 @@ def render_config_toml(
     return base
 
 
+def detect_generation_status(root: Path) -> tuple[str | None, bool]:
+    """Return `(generation, in_progress)` consistently across CLI and upgrade.sh.
+
+    Distinguishes:
+      - Completed v2 (`config.toml` + `current.json`, or `migration-state.json` stage=completed,
+        or pure v2 `config.toml` with no legacy configs present)
+      - In-progress migration (`migration-state.json` stage != completed, or `config.toml`
+        without `current.json` while legacy config still exists)
+      - Legacy `sbctl` / `sub-srv-v1`
+      - Fresh host (`None`)
+    """
+    mstate = load_migration_state(root)
+    if mstate is not None:
+        stage = str(mstate.get("stage", ""))
+        src = str(mstate.get("source_generation", ""))
+        if stage == "completed":
+            return ("v2", False)
+        if src in ("sbctl", "sub-srv-v1"):
+            return (src, True)
+
+    has_v2_cfg = (root / "etc/vps-sub-meter/config.toml").is_file()
+    has_current = (root / "var/lib/vps-sub-meter/current.json").is_file()
+    has_sbctl = (root / "etc/sbctl/config.toml").is_file()
+    has_v1 = (root / "etc/sub-srv/config.conf").is_file()
+
+    if has_v2_cfg and has_current:
+        return ("v2", False)
+    if has_v2_cfg and not has_current:
+        if has_sbctl:
+            return ("sbctl", True)
+        if has_v1:
+            return ("sub-srv-v1", True)
+        return ("v2", False)
+    if has_sbctl:
+        return ("sbctl", False)
+    if has_v1:
+        return ("sub-srv-v1", False)
+    return (None, False)
+
+
 def detect_generation(root: Path) -> str | None:
-    if (root / "etc/vps-sub-meter/config.toml").is_file():
-        return "v2"
-    if (root / "etc/sbctl/config.toml").is_file():
-        return "sbctl"
-    if (root / "etc/sub-srv/config.conf").is_file():
-        return "sub-srv-v1"
-    return None
+    gen, _ = detect_generation_status(root)
+    return gen
 
 
-def migrate_sbctl(root: Path, check_only: bool) -> dict:
+def prepare_sbctl_plan(root: Path) -> tuple[dict, dict]:
     raw = parse_simple_toml((root / "etc/sbctl/config.toml").read_text(encoding="utf-8"))
     sub_host = str(raw.get("subscription_host", "")).strip()
     proxy_host = str(raw.get("proxy_host", "")).strip() or sub_host
@@ -448,11 +507,9 @@ def migrate_sbctl(root: Path, check_only: bool) -> dict:
         http_fallback = 2080
 
     decoy = str(raw.get("reality_decoy_sni", "")).strip()
-    # This legacy target fails the REALITY handshake with ML-DSA-65 enabled.
     if not valid_hostname(decoy) or decoy.rstrip(".").lower() == "gateway.icloud.com":
         decoy = None
 
-    # Tokens: keep active credentials ONLY (strictly exclude revoked entries).
     now_ts = int(time.time())
     tokens: list[dict] = []
     seen_tok: set[str] = set()
@@ -481,7 +538,6 @@ def migrate_sbctl(root: Path, check_only: bool) -> dict:
             str(entry.get("credential", "")),
         )
 
-    # Defaults for nodes & secrets
     node_names = [
         "vless-reality-pqc",
         "vless-xhttp-pqc",
@@ -533,7 +589,6 @@ def migrate_sbctl(root: Path, check_only: bool) -> dict:
         "password": str(tuic_raw.get("password", "")),
     }
 
-    # Check if hybrid xray + sing-box-pqc setup is present
     xray_p = root / "usr/local/etc/xray/config.json"
     sb_pqc_p = root / "usr/local/etc/sing-box-pqc/config.json"
     uri_p = root / "usr/local/etc/xray-sub/uri.txt"
@@ -610,7 +665,6 @@ def migrate_sbctl(root: Path, check_only: bool) -> dict:
             if len(extracted) >= 5:
                 node_names = extracted[:5]
 
-    # Argo migration if configured
     argo_cfg = None
     argo_ws_sec: dict = {}
     argo_ips: list[str] = []
@@ -656,7 +710,6 @@ def migrate_sbctl(root: Path, check_only: bool) -> dict:
                 "ws_inbounds": ws_list,
             }
 
-    # Traffic config & state
     limit_bytes = int(raw.get("monthly_traffic_limit", 0) or 0)
     monthly_gb = round(limit_bytes / float(1024**3), 2) if limit_bytes > 0 else 0.0
     reset_tz = str(raw.get("accounting_timezone", "UTC") or "UTC")
@@ -694,21 +747,6 @@ def migrate_sbctl(root: Path, check_only: bool) -> dict:
         if isinstance(xs_st.get("next_reset_ts"), int) and xs_st["next_reset_ts"] > int(time.time()):
             next_reset_ts = int(xs_st["next_reset_ts"])
 
-    summary = {
-        "generation": "sbctl",
-        "domain": domain,
-        "public_ip": public_ip,
-        "interface": interface,
-        "tokens_preserved": len(tokens),
-        "argo_enabled": bool(argo_cfg),
-        "extra_https_port": extra_https_port,
-        "traffic_acc_rx": acc_rx,
-        "traffic_acc_tx": acc_tx,
-    }
-    if check_only:
-        return summary
-
-    vsm_ugid, vsm_gid = live_ids(root)
     toml_text = render_config_toml(
         profile_name="VPS 5Proto-PQC",
         domain=domain,
@@ -734,14 +772,6 @@ def migrate_sbctl(root: Path, check_only: bool) -> dict:
         tuic_port=tuic_port,
         argo_cfg=argo_cfg,
     )
-    write_atomic(
-        root / "etc/vps-sub-meter/config.toml",
-        toml_text.encode("utf-8"),
-        0o640,
-        uid=0 if is_root() else None,
-        gid=vsm_gid,
-    )
-
     secrets_obj = {
         "tokens": tokens,
         "vless_reality_pqc": vless_reality_sec,
@@ -751,23 +781,6 @@ def migrate_sbctl(root: Path, check_only: bool) -> dict:
         "tuic_bbr": tuic_sec,
         "argo_ws": argo_ws_sec,
     }
-    write_atomic(
-        root / "etc/vps-sub-meter/secrets.json",
-        (json.dumps(secrets_obj, indent=2) + "\n").encode("utf-8"),
-        0o600,
-        uid=0 if is_root() else None,
-        gid=0 if is_root() else None,
-    )
-
-    if argo_ips:
-        write_atomic(
-            root / "etc/vps-sub-meter/argo-ips.txt",
-            ("# Argo Cloudflare 优选 IP（支持自定义编辑，保存后即时生效）\n" + "\n".join(argo_ips) + "\n").encode("utf-8"),
-            0o640,
-            uid=0 if is_root() else None,
-            gid=vsm_gid,
-        )
-
     traffic_obj = {
         "schema": 1,
         "interface": interface,
@@ -778,17 +791,31 @@ def migrate_sbctl(root: Path, check_only: bool) -> dict:
         "accumulated_tx": acc_tx,
         "cycle_next_reset_ts": next_reset_ts,
     }
-    write_atomic(
-        root / "var/lib/vps-sub-meter/traffic-state.json",
-        (json.dumps(traffic_obj, indent=2) + "\n").encode("utf-8"),
-        0o640,
-        uid=vsm_ugid[0] if vsm_ugid else None,
-        gid=vsm_ugid[1] if vsm_ugid else None,
-    )
-    return summary
+    summary = {
+        "generation": "sbctl",
+        "domain": domain,
+        "public_ip": public_ip,
+        "interface": interface,
+        "tokens_preserved": len(tokens),
+        "argo_enabled": bool(argo_cfg),
+        "extra_https_port": extra_https_port,
+        "traffic_acc_rx": acc_rx,
+        "traffic_acc_tx": acc_tx,
+    }
+    artifacts = {
+        "source_paths": {
+            "config": "/etc/sbctl/config.toml",
+            "state": "/var/lib/sbctl/state.json",
+        },
+        "config_toml": toml_text,
+        "secrets_obj": secrets_obj,
+        "traffic_obj": traffic_obj,
+        "argo_ips": argo_ips,
+    }
+    return summary, artifacts
 
 
-def migrate_sub_srv_v1(root: Path, check_only: bool) -> dict:
+def prepare_sub_srv_v1_plan(root: Path) -> tuple[dict, dict]:
     conf = parse_subsrv_conf((root / "etc/sub-srv/config.conf").read_text(encoding="utf-8"))
     raw_host = conf.get("DOMAIN", "").strip()
     if not raw_host or is_ip_literal(raw_host):
@@ -845,21 +872,6 @@ def migrate_sub_srv_v1(root: Path, check_only: bool) -> dict:
             pass
 
     next_reset_ts = compute_next_reset_ts(reset_day, reset_hour, reset_min, reset_tz)
-    summary = {
-        "generation": "sub-srv-v1",
-        "domain": domain,
-        "public_ip": public_ip,
-        "interface": interface,
-        "tokens_preserved": len(tokens),
-        "argo_enabled": False,
-        "extra_https_port": None,
-        "traffic_acc_rx": acc_rx,
-        "traffic_acc_tx": acc_tx,
-    }
-    if check_only:
-        return summary
-
-    vsm_ugid, vsm_gid = live_ids(root)
     toml_text = render_config_toml(
         profile_name="VPS 5Proto-PQC",
         domain=domain,
@@ -891,14 +903,6 @@ def migrate_sub_srv_v1(root: Path, check_only: bool) -> dict:
         tuic_port=2096,
         argo_cfg=None,
     )
-    write_atomic(
-        root / "etc/vps-sub-meter/config.toml",
-        toml_text.encode("utf-8"),
-        0o640,
-        uid=0 if is_root() else None,
-        gid=vsm_gid,
-    )
-
     secrets_obj = {
         "tokens": tokens,
         "vless_reality_pqc": {},
@@ -908,14 +912,6 @@ def migrate_sub_srv_v1(root: Path, check_only: bool) -> dict:
         "tuic_bbr": {},
         "argo_ws": {},
     }
-    write_atomic(
-        root / "etc/vps-sub-meter/secrets.json",
-        (json.dumps(secrets_obj, indent=2) + "\n").encode("utf-8"),
-        0o600,
-        uid=0 if is_root() else None,
-        gid=0 if is_root() else None,
-    )
-
     traffic_obj = {
         "schema": 1,
         "interface": interface,
@@ -926,30 +922,207 @@ def migrate_sub_srv_v1(root: Path, check_only: bool) -> dict:
         "accumulated_tx": acc_tx,
         "cycle_next_reset_ts": next_reset_ts,
     }
+    summary = {
+        "generation": "sub-srv-v1",
+        "domain": domain,
+        "public_ip": public_ip,
+        "interface": interface,
+        "tokens_preserved": len(tokens),
+        "argo_enabled": False,
+        "extra_https_port": None,
+        "traffic_acc_rx": acc_rx,
+        "traffic_acc_tx": acc_tx,
+    }
+    artifacts = {
+        "source_paths": {
+            "config": "/etc/sub-srv/config.conf",
+            "state": "/var/lib/subsrv/tx_state.json",
+        },
+        "config_toml": toml_text,
+        "secrets_obj": secrets_obj,
+        "traffic_obj": traffic_obj,
+        "argo_ips": [],
+    }
+    return summary, artifacts
+
+
+def validate_staged_artifacts(stage_dir: Path) -> None:
+    cfg = (stage_dir / "config.toml").read_text(encoding="utf-8")
+    parsed_cfg = parse_simple_toml(cfg)
+    if "traffic" not in parsed_cfg or "nodes" not in parsed_cfg:
+        raise ValueError("staged config.toml missing required sections")
+    sec = json.loads((stage_dir / "secrets.json").read_text(encoding="utf-8"))
+    if not isinstance(sec.get("tokens"), list):
+        raise ValueError("staged secrets.json invalid tokens field")
+    tx = json.loads((stage_dir / "traffic-state.json").read_text(encoding="utf-8"))
+    for req in ("schema", "interface", "accumulated_rx", "accumulated_tx", "cycle_next_reset_ts"):
+        if req not in tx:
+            raise ValueError(f"staged traffic-state.json missing {req}")
+
+
+def valid_json_file(path: Path, required_keys: tuple[str, ...]) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return isinstance(data, dict) and all(k in data for k in required_keys)
+    except Exception:
+        return False
+
+
+def commit_migration_plan(
+    root: Path,
+    source_gen: str,
+    artifacts: dict,
+    fail_after_stage: str | None = None,
+) -> None:
+    vsm_ugid, vsm_gid = live_ids(root)
+    uid_root = 0 if is_root() else None
+    uid_vsm = vsm_ugid[0] if vsm_ugid else None
+    gid_vsm = vsm_ugid[1] if vsm_ugid else None
+
+    existing = load_migration_state(root)
+    completed: list[str] = []
+    if existing and existing.get("source_generation") == source_gen:
+        raw_steps = existing.get("completed_steps")
+        if isinstance(raw_steps, list):
+            completed = [str(s) for s in raw_steps]
+
+    def save_stage(stage: str) -> None:
+        if stage not in completed:
+            completed.append(stage)
+        save_migration_state(
+            root,
+            {
+                "schema": 1,
+                "source_generation": source_gen,
+                "stage": stage,
+                "completed_steps": completed,
+                "source_paths": artifacts["source_paths"],
+            },
+            uid=uid_root,
+            gid=vsm_gid,
+        )
+        if fail_after_stage == stage:
+            raise RuntimeError(f"injected failure after stage {stage}")
+
+    # Stage 1: write and validate all artifacts inside staging directory first
+    stage_dir = root / "var/lib/vps-sub-meter/.migration-stage"
+    stage_dir.mkdir(parents=True, exist_ok=True)
     write_atomic(
-        root / "var/lib/vps-sub-meter/traffic-state.json",
-        (json.dumps(traffic_obj, indent=2) + "\n").encode("utf-8"),
+        stage_dir / "config.toml",
+        artifacts["config_toml"].encode("utf-8"),
         0o640,
-        uid=vsm_ugid[0] if vsm_ugid else None,
-        gid=vsm_ugid[1] if vsm_ugid else None,
+        uid=uid_root,
+        gid=vsm_gid,
     )
+    write_atomic(
+        stage_dir / "secrets.json",
+        (json.dumps(artifacts["secrets_obj"], indent=2) + "\n").encode("utf-8"),
+        0o600,
+        uid=uid_root,
+        gid=uid_root,
+    )
+    write_atomic(
+        stage_dir / "traffic-state.json",
+        (json.dumps(artifacts["traffic_obj"], indent=2) + "\n").encode("utf-8"),
+        0o640,
+        uid=uid_vsm,
+        gid=gid_vsm,
+    )
+    validate_staged_artifacts(stage_dir)
+    save_stage("staged")
+
+    # Stage 2: write config.toml if not yet recorded (or missing)
+    cfg_dest = root / "etc/vps-sub-meter/config.toml"
+    if "config_written" not in completed or not cfg_dest.is_file():
+        write_atomic(
+            cfg_dest,
+            (stage_dir / "config.toml").read_bytes(),
+            0o640,
+            uid=uid_root,
+            gid=vsm_gid,
+        )
+    save_stage("config_written")
+
+    # Stage 3: write secrets.json & argo-ips.txt (never overwrite validated secrets from prior step)
+    sec_dest = root / "etc/vps-sub-meter/secrets.json"
+    if "secrets_written" not in completed or not valid_json_file(sec_dest, ("tokens",)):
+        write_atomic(
+            sec_dest,
+            (stage_dir / "secrets.json").read_bytes(),
+            0o600,
+            uid=uid_root,
+            gid=uid_root,
+        )
+        if artifacts["argo_ips"]:
+            write_atomic(
+                root / "etc/vps-sub-meter/argo-ips.txt",
+                ("# Argo Cloudflare 优选 IP（支持自定义编辑，保存后即时生效）\n" + "\n".join(artifacts["argo_ips"]) + "\n").encode("utf-8"),
+                0o640,
+                uid=uid_root,
+                gid=vsm_gid,
+            )
+    save_stage("secrets_written")
+
+    # Stage 4: write traffic-state.json (never double-accumulate on retry)
+    tx_dest = root / "var/lib/vps-sub-meter/traffic-state.json"
+    if "traffic_written" not in completed or not valid_json_file(
+        tx_dest, ("schema", "accumulated_rx", "accumulated_tx")
+    ):
+        write_atomic(
+            tx_dest,
+            (stage_dir / "traffic-state.json").read_bytes(),
+            0o640,
+            uid=uid_vsm,
+            gid=gid_vsm,
+        )
+    save_stage("traffic_written")
+
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    save_stage("completed")
+
+
+def migrate_sbctl(
+    root: Path, check_only: bool, fail_after_stage: str | None = None
+) -> dict:
+    summary, artifacts = prepare_sbctl_plan(root)
+    if check_only:
+        return summary
+    commit_migration_plan(root, "sbctl", artifacts, fail_after_stage=fail_after_stage)
     return summary
 
 
-def run_migration(root: Path, check_only: bool = False) -> dict:
-    gen = detect_generation(root)
+def migrate_sub_srv_v1(
+    root: Path, check_only: bool, fail_after_stage: str | None = None
+) -> dict:
+    summary, artifacts = prepare_sub_srv_v1_plan(root)
+    if check_only:
+        return summary
+    commit_migration_plan(root, "sub-srv-v1", artifacts, fail_after_stage=fail_after_stage)
+    return summary
+
+
+def run_migration(
+    root: Path,
+    check_only: bool = False,
+    fail_after_stage: str | None = None,
+) -> dict:
+    gen, in_progress = detect_generation_status(root)
     if gen is None:
         raise FileNotFoundError(
             "未检测到历史部署（/etc/vps-sub-meter、/etc/sbctl 或 /etc/sub-srv），请使用 install.sh 全新安装"
         )
     if gen == "v2":
         return {"generation": "v2", "migrated": False}
+    effective_fail = fail_after_stage or os.environ.get("VSM_TEST_FAIL_AFTER_STAGE") or None
     if gen == "sbctl":
-        res = migrate_sbctl(root, check_only=check_only)
-        res["migrated"] = not check_only
-        return res
-    res = migrate_sub_srv_v1(root, check_only=check_only)
+        res = migrate_sbctl(root, check_only=check_only, fail_after_stage=effective_fail)
+    else:
+        res = migrate_sub_srv_v1(root, check_only=check_only, fail_after_stage=effective_fail)
     res["migrated"] = not check_only
+    if in_progress:
+        res["in_progress"] = True
     return res
 
 
@@ -980,6 +1153,8 @@ def format_check_report(res: dict) -> str:
         return "\n".join(lines)
 
     gen_label = "sbctl 历史部署（Gen 2）" if gen == "sbctl" else "sub-srv 早期部署（Gen 1）"
+    if res.get("in_progress"):
+        gen_label += " [检测到未完成的迁移，将继续恢复]"
     cfg_path = "/etc/sbctl/config.toml" if gen == "sbctl" else "/etc/sub-srv/config.conf"
     domain = (res.get("domain") or "").strip()
     public_ip = (res.get("public_ip") or "").strip()

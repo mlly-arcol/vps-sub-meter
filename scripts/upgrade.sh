@@ -53,17 +53,132 @@ if [[ "$RELEASE_ONLY" -eq 1 && ( -n "$LOCAL_DIR" || "$FROM_SOURCE" -eq 1 ) ]]; t
 fi
 
 detect_local_generation() {
-  if [[ -f /etc/vps-sub-meter/config.toml && -f /var/lib/vps-sub-meter/current.json ]]; then
+  local root=${1:-/}
+  local prefix=${root%/}
+  [[ "$root" == "/" ]] && prefix=""
+  local mstate="${prefix}/var/lib/vps-sub-meter/migration-state.json"
+  if [[ -r "$mstate" ]]; then
+    local stage="" src=""
+    if command -v jq >/dev/null 2>&1; then
+      stage=$(jq -r '.stage // empty' "$mstate" 2>/dev/null || true)
+      src=$(jq -r '.source_generation // empty' "$mstate" 2>/dev/null || true)
+    else
+      stage=$(awk -F'"' '/"stage"[[:space:]]*:/{print $4; exit}' "$mstate" 2>/dev/null || true)
+      src=$(awk -F'"' '/"source_generation"[[:space:]]*:/{print $4; exit}' "$mstate" 2>/dev/null || true)
+    fi
+    if [[ "$stage" == "completed" ]]; then
+      echo "v2"
+      return 0
+    elif [[ "$src" == "sbctl" || "$src" == "sub-srv-v1" ]]; then
+      echo "$src"
+      return 0
+    fi
+  fi
+  if [[ -f "${prefix}/etc/vps-sub-meter/config.toml" && -f "${prefix}/var/lib/vps-sub-meter/current.json" ]]; then
     echo "v2"
-  elif [[ -f /etc/sbctl/config.toml ]]; then
+  elif [[ -f "${prefix}/etc/vps-sub-meter/config.toml" ]]; then
+    if [[ -f "${prefix}/etc/sbctl/config.toml" ]]; then
+      echo "sbctl"
+    elif [[ -f "${prefix}/etc/sub-srv/config.conf" ]]; then
+      echo "sub-srv-v1"
+    else
+      echo "v2"
+    fi
+  elif [[ -f "${prefix}/etc/sbctl/config.toml" ]]; then
     echo "sbctl"
-  elif [[ -f /etc/sub-srv/config.conf ]]; then
+  elif [[ -f "${prefix}/etc/sub-srv/config.conf" ]]; then
     echo "sub-srv-v1"
-  elif [[ -f /etc/vps-sub-meter/config.toml ]]; then
-    echo "v2"
   else
     echo "none"
   fi
+}
+
+create_verified_backup() {
+  local root=${1:-/}
+  local out_path=${2:?missing backup path}
+  local prefix=${root%/}
+  [[ "$root" == "/" ]] && prefix=""
+
+  local rel_paths=() p match rel
+  for p in etc/vps-sub-meter var/lib/vps-sub-meter etc/sbctl var/lib/sbctl \
+           etc/sing-box usr/local/etc/xray usr/local/etc/sing-box-pqc \
+           usr/local/etc/xray-sub var/lib/xray-sub etc/*argo-sub \
+           etc/sub-srv var/lib/subsrv etc/s-box etc/letsencrypt/renewal; do
+    for match in "${prefix}/${p}"; do
+      if [[ -e "$match" || -L "$match" ]]; then
+        rel="${match#${prefix}/}"
+        rel_paths+=("$rel")
+      fi
+    done
+  done
+  [[ ${#rel_paths[@]} -gt 0 ]] || return 0
+
+  mkdir -p "$(dirname "$out_path")"
+  local meta_dir tmp_tar cur_ver="none"
+  meta_dir=$(mktemp -d)
+  tmp_tar=$(mktemp "$(dirname "$out_path")/.pre-vsm-upgrade.XXXXXX.tar.gz.tmp")
+  cleanup_backup_tmp() {
+    rm -f -- "$tmp_tar"
+    rm -rf -- "$meta_dir"
+  }
+  trap cleanup_backup_tmp RETURN
+
+  if [[ -x "${prefix}/usr/local/bin/vps-sub-meter" ]]; then
+    cur_ver=$("${prefix}/usr/local/bin/vps-sub-meter" --version 2>/dev/null | awk '{print $NF; exit}' || echo "unknown")
+  fi
+  {
+    printf 'vsm_version=%s\n' "$cur_ver"
+    printf 'recorded_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    for rel in "${rel_paths[@]}"; do
+      printf 'path=%s\n' "$rel"
+    done
+    if [[ "$root" == "/" ]] && command -v systemctl >/dev/null 2>&1; then
+      for u in vps-sub-meter.service vps-sub-meter-xray.service vps-sub-meter-singbox.service \
+               vps-sub-meter-argo.service sub-server.service caddy.service sb.service \
+               sing-box.service sbctl.service sbctl-xray.service xray.service sing-box-pqc.service; do
+        printf 'unit=%s active=%s enabled=%s\n' \
+          "$u" \
+          "$(systemctl is-active "$u" 2>/dev/null || echo inactive)" \
+          "$(systemctl is-enabled "$u" 2>/dev/null || echo disabled)"
+      done
+    fi
+  } >"${meta_dir}/upgrade-snapshot-meta.txt"
+
+  (
+    umask 077
+    tar -czf "$tmp_tar" -C "$root" "${rel_paths[@]}" -C "$meta_dir" upgrade-snapshot-meta.txt
+  )
+  local list_out
+  list_out=$(tar -tzf "$tmp_tar")
+  grep -qx 'upgrade-snapshot-meta.txt' <<<"$list_out"
+  for rel in "${rel_paths[@]}"; do
+    grep -qE "^(\./)?${rel}(/|\$)" <<<"$list_out"
+  done
+  chmod 0600 "$tmp_tar"
+  mv -f "$tmp_tar" "$out_path"
+}
+
+caddy_is_shared() {
+  local caddyfile=${1:?} domain=${2:-}
+  [[ -r "$caddyfile" ]] || return 1
+  local hosts
+  hosts=$(awk '
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    /^[[:space:]]*[A-Za-z0-9.*,:/_-]+[[:space:]]*\{/ {
+      h=$1; gsub(/,$/, "", h); gsub(/^https?:\/\//, "", h); sub(/:.*/, "", h);
+      if (h != "" && h !~ /^:/ && h !~ /^\(/ ) print tolower(h)
+    }
+  ' "$caddyfile" | sort -u)
+  [[ -n "$hosts" ]] || return 1
+  if [[ -z "$domain" ]]; then
+    return 0
+  fi
+  local lower_dom
+  lower_dom=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]')
+  if grep -qxv "$lower_dom" <<<"$hosts"; then
+    return 0
+  fi
+  return 1
 }
 
 check_format_iec() {
@@ -362,6 +477,10 @@ print("\x1f".join(str(x).replace("\x1f", " ") for x in [
   echo ""
 }
 
+if [[ "${VSM_UPGRADE_SOURCE_ONLY:-0}" == 1 ]]; then
+  return 0
+fi
+
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
   run_upgrade_check
   exit 0
@@ -473,20 +592,13 @@ else
   STAGE_DIR="$WORK_DIR"
 fi
 
-# 1. Full encrypted-permission pre-upgrade backup before mutating system files
+# 1. Verified private pre-upgrade backup before mutating any system file
 BACKUP="/root/pre-vsm-upgrade-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
-BACKUP_PATHS=()
-for p in /etc/vps-sub-meter /var/lib/vps-sub-meter /etc/sbctl /var/lib/sbctl \
-         /etc/sing-box /usr/local/etc/xray /usr/local/etc/sing-box-pqc \
-         /usr/local/etc/xray-sub /var/lib/xray-sub /etc/*argo-sub \
-         /etc/sub-srv /var/lib/subsrv /etc/s-box /etc/letsencrypt/renewal; do
-  [[ -e "$p" ]] && BACKUP_PATHS+=("$p")
-done
-if [[ ${#BACKUP_PATHS[@]} -gt 0 ]]; then
-  umask 077
-  tar -czf "$BACKUP" "${BACKUP_PATHS[@]}" 2>/dev/null || true
-  echo "已创建升级前配置与账本备份: $BACKUP"
+if ! create_verified_backup "/" "$BACKUP"; then
+  echo "升级前备份创建或校验失败，已中止升级（现网配置与服务未受影响）。" >&2
+  exit 2
 fi
+[[ -f "$BACKUP" ]] && echo "已校验并创建升级前配置与账本备份: $BACKUP"
 
 # 2. Install binaries, modular scripts & templates (preserving existing v2 user config/templates unless forced)
 INSTALL_FLAGS=(--local-dir "$STAGE_DIR")
@@ -555,6 +667,32 @@ import_legacy_sbctl_cert() {
   chmod 0640 "${dst}/fullchain.pem" "${dst}/privkey.pem"
 }
 
+RETIRED_UNITS=()
+record_and_retire_unit() {
+  local unit=$1
+  local was_active was_enabled
+  was_active=$(systemctl is-active "$unit" 2>/dev/null || echo inactive)
+  was_enabled=$(systemctl is-enabled "$unit" 2>/dev/null || echo disabled)
+  if [[ "$was_active" == "active" || "$was_enabled" == "enabled" ]]; then
+    RETIRED_UNITS+=("${unit}:${was_active}:${was_enabled}")
+  fi
+  systemctl disable --now "$unit" 2>/dev/null || true
+}
+
+restore_retired_units() {
+  local entry unit was_active was_enabled
+  for entry in "${RETIRED_UNITS[@]:-}"; do
+    [[ -n "$entry" ]] || continue
+    IFS=':' read -r unit was_active was_enabled <<<"$entry"
+    if [[ "$was_enabled" == "enabled" ]]; then
+      systemctl enable "$unit" 2>/dev/null || true
+    fi
+    if [[ "$was_active" == "active" ]]; then
+      systemctl start "$unit" 2>/dev/null || true
+    fi
+  done
+}
+
 if [[ "$EXISTING_GEN" == "sbctl" ]]; then
   if [[ -n "$DOMAIN_VAL" && -r "/etc/letsencrypt/live/${DOMAIN_VAL}/fullchain.pem" ]]; then
     bash /usr/local/lib/vps-sub-meter/cert.sh sync "$DOMAIN_VAL" || true
@@ -563,6 +701,15 @@ if [[ "$EXISTING_GEN" == "sbctl" ]]; then
   elif [[ -d /var/lib/sbctl/certificates/www.bing.com ]]; then
     import_legacy_sbctl_cert "www.bing.com" || true
   fi
+  for u in xray.service sing-box-pqc.service hy2-porthop.service xray-sub.service \
+           sbctl-http.socket sbctl.service sing-box.service sbctl-xray.service \
+           sbctl-recover.service cloudflared-sbctl.service; do
+    was_active=$(systemctl is-active "$u" 2>/dev/null || echo inactive)
+    was_enabled=$(systemctl is-enabled "$u" 2>/dev/null || echo disabled)
+    if [[ "$was_active" == "active" || "$was_enabled" == "enabled" ]]; then
+      RETIRED_UNITS+=("${u}:${was_active}:${was_enabled}")
+    fi
+  done
   bash /usr/local/lib/vps-sub-meter/migrate-sbctl.sh
 elif [[ "$EXISTING_GEN" == "sub-srv-v1" ]]; then
   # Copy Caddy certificate if present before stopping Caddy
@@ -581,9 +728,14 @@ elif [[ "$EXISTING_GEN" == "sub-srv-v1" ]]; then
   for u in sub-server.service refresh-sub-copy.timer refresh-sub-copy.service \
            reset-tx-baseline.timer reset-tx-baseline.service \
            sync-caddy-cert-to-singbox.timer sync-caddy-cert-to-singbox.service \
-           caddy.service sb.service sing-box.service; do
-    systemctl disable --now "$u" 2>/dev/null || true
+           sb.service sing-box.service; do
+    record_and_retire_unit "$u"
   done
+  if caddy_is_shared /etc/caddy/Caddyfile "$DOMAIN_VAL"; then
+    echo "注意: 检测到 /etc/caddy/Caddyfile 服务其他站点，已保留 caddy.service 运行（若端口冲突请调整配置或启用外部证书模式）。" >&2
+  else
+    record_and_retire_unit "caddy.service"
+  fi
 fi
 
 if [[ -z "$DOMAIN_VAL" ]]; then
@@ -610,8 +762,12 @@ chown -R root:vsm-cert /var/lib/vps-sub-meter/certificates
 find /var/lib/vps-sub-meter/certificates -type d -exec chmod 0750 {} +
 find /var/lib/vps-sub-meter/certificates -type f -exec chmod 0640 {} +
 
-# 6. Apply & verify dual-core configs transactionally
-/usr/local/bin/vsm apply
+# 6. Apply & verify dual-core configs transactionally (restore retired legacy services on failure)
+if ! /usr/local/bin/vsm apply; then
+  echo "vsm apply 失败，正在恢复升级前停用的旧服务状态..." >&2
+  restore_retired_units
+  exit 2
+fi
 if [[ "$EXISTING_GEN" == sbctl && -s /etc/cloudflared/sbctl-argo.token ]] \
    && /usr/local/bin/vsm config show | jq -e '.argo.enabled' >/dev/null; then
   bash /usr/local/lib/vps-sub-meter/argo.sh setup --token-stdin <<<"$(cat /etc/cloudflared/sbctl-argo.token)"
