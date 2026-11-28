@@ -94,6 +94,15 @@ pub trait HostOps {
     fn sync_ufw(&self, specs: &[String]) -> Option<String>;
     fn refresh_argo(&self, config: &Config) -> Option<String>;
     fn fix_permissions(&self, gen_dir: &Path);
+    fn sync_external_cert(
+        &self,
+        _sni: &str,
+        _cert_path: &str,
+        _key_path: &str,
+        _cert_base: &Path,
+    ) -> Result<(), ApplyError> {
+        Ok(())
+    }
     fn verify_serve_ready(
         &self,
         root: &Path,
@@ -258,6 +267,35 @@ impl HostOps for LiveHostOps {
         fix_live_permissions(gen_dir);
     }
 
+    fn sync_external_cert(
+        &self,
+        sni: &str,
+        cert_path: &str,
+        key_path: &str,
+        cert_base: &Path,
+    ) -> Result<(), ApplyError> {
+        let helper = Path::new("/usr/local/lib/vps-sub-meter/cert.sh");
+        if !helper.is_file() {
+            return Err(ApplyError::System(
+                "找不到 /usr/local/lib/vps-sub-meter/cert.sh".into(),
+            ));
+        }
+        let mut command = Command::new(helper);
+        command.arg("import-external").arg("--no-reload");
+        command.env("VSM_ROOT", "/").env("CERT_BASE", cert_base);
+        let out = command.args([sni, cert_path, key_path]).output()?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            Err(ApplyError::System(if err.is_empty() {
+                format!("外部证书导入校验失败（退出码 {}）", out.status)
+            } else {
+                format!("外部证书导入校验失败: {err}")
+            }))
+        }
+    }
+
     fn verify_serve_ready(
         &self,
         root: &Path,
@@ -267,13 +305,9 @@ impl HostOps for LiveHostOps {
     ) -> Result<(), ApplyError> {
         let deadline = Instant::now() + Duration::from_secs(4);
         let ready_path = root.join(SERVE_READY_REL);
-        let cert_exists = !config.is_ip_mode()
-            && root
-                .join(VAR_DIR)
-                .join("certificates")
-                .join(config.tls_sni())
-                .join("fullchain.pem")
-                .is_file();
+        let require_tls = config.is_external_cert()
+            || (config.has_tls_domain()
+                && Path::new(&render::cert_paths(root, config).fullchain).is_file());
 
         let probe_port = if config.is_ip_mode() {
             config.server.http_fallback_port
@@ -292,7 +326,7 @@ impl HostOps for LiveHostOps {
                 .and_then(|bytes| serde_json::from_slice::<ServeReady>(&bytes).ok())
                 .is_some_and(|ready| {
                     let pid_matches = current_pid.is_none_or(|p| p == ready.pid);
-                    let tls_ok = !cert_exists || ready.tls_ready;
+                    let tls_ok = !require_tls || ready.tls_ready;
                     pid_matches && tls_ok
                 });
             let tcp_ok = TcpStream::connect_timeout(
@@ -584,6 +618,44 @@ fn serve_listener_or_tls_changed(old: Option<&Config>, new: &Config) -> bool {
         || old.xray_fronts_443() != new.xray_fronts_443()
 }
 
+fn core_uses_certificate(config: &Config, unit: &str) -> bool {
+    use crate::config::EngineKind;
+    let (engine, direct_tls) = match unit {
+        "vps-sub-meter-xray.service" => (EngineKind::Xray, config.nodes.vless_xhttp_pqc.enabled),
+        "vps-sub-meter-singbox.service" => (
+            EngineKind::SingBox,
+            config.nodes.anytls_tcp.enabled
+                || config.nodes.hysteria2_hop.enabled
+                || config.nodes.tuic_bbr.enabled,
+        ),
+        _ => return false,
+    };
+    direct_tls
+        || (config.argo.enabled
+            && config
+                .argo
+                .ws_inbounds
+                .iter()
+                .any(|ws| ws.engine == engine && ws.tls))
+}
+
+pub fn refresh_external_certificate(
+    root: &Path,
+    domain: &str,
+    sources: Option<(&str, &str)>,
+) -> Result<ApplyReport, ApplyError> {
+    let revision = store::config_revision(root)?;
+    let mut config = Config::load(root)?;
+    if !config.is_external_cert() || !config.tls_sni().eq_ignore_ascii_case(domain) {
+        return Err(ApplyError::System("目标域名未启用外部证书模式".into()));
+    }
+    if let Some((cert, key)) = sources {
+        config.server.external_cert_path = Some(cert.to_owned());
+        config.server.external_key_path = Some(key.to_owned());
+    }
+    apply_candidate_at_revision(root, config, Some(&revision))
+}
+
 fn apply_with_keys(
     root: &Path,
     rotate_keys: bool,
@@ -621,8 +693,43 @@ fn apply_with_keys(
 
     let compiled = render::compile_all(root, &config, &secrets)?;
 
-    // Pre-flight check with real kernel binaries before touching any live config or service.
-    preflight_kernels(root, &compiled, xray_bin.as_deref(), sb_bin.as_deref())?;
+    let live = ops.is_live() && root == Path::new("/");
+    let manage_services = live || ops.manage_in_sandbox();
+    let live_certs = render::cert_paths(root, &config);
+    let staged_cert = if manage_services && config.is_external_cert() {
+        let dir = tempfile::tempdir()?;
+        let paths = render::external_cert_paths(dir.path(), config.tls_sni());
+        let (cert, key) = config
+            .external_cert_sources()
+            .unwrap_or((&live_certs.fullchain, &live_certs.privkey));
+        ops.sync_external_cert(config.tls_sni(), cert, key, dir.path())?;
+        if live {
+            crate::serve::load_rustls_config(
+                Path::new(&paths.fullchain),
+                Path::new(&paths.privkey),
+            )
+            .map_err(|error| ApplyError::System(format!("订阅 TLS 无法加载外部证书: {error}")))?;
+        }
+        let xray = render::server::compile_xray_server(&config, &secrets, &paths)?;
+        let singbox = render::server::compile_singbox_server(&config, &secrets, &paths)?;
+        preflight_kernels(
+            root,
+            xray.as_deref(),
+            singbox.as_deref(),
+            xray_bin.as_deref(),
+            sb_bin.as_deref(),
+        )?;
+        Some((dir, paths))
+    } else {
+        preflight_kernels(
+            root,
+            compiled.xray_server.as_deref(),
+            compiled.singbox_server.as_deref(),
+            xray_bin.as_deref(),
+            sb_bin.as_deref(),
+        )?;
+        None
+    };
 
     // Stage immutable client generation directory (current.json is NOT switched yet).
     let gen_id = random_hex(12)?;
@@ -662,8 +769,16 @@ fn apply_with_keys(
         backups.push(prev_cfg);
     }
 
-    let live = ops.is_live() && root == Path::new("/");
-    let manage_services = live || ops.manage_in_sandbox();
+    let external_cert_changed = if let Some((_, staged)) = &staged_cert {
+        let cert = backup_path(PathBuf::from(&live_certs.fullchain), 0o640)?;
+        let key = backup_path(PathBuf::from(&live_certs.privkey), 0o640)?;
+        let changed = Some(fs::read(&staged.fullchain)?) != cert.bytes
+            || Some(fs::read(&staged.privkey)?) != key.bytes;
+        backups.extend([cert, key]);
+        changed
+    } else {
+        false
+    };
     let unit_snapshots: Vec<UnitSnapshot> = if manage_services {
         [
             "vps-sub-meter.service",
@@ -685,21 +800,35 @@ fn apply_with_keys(
     let old_hy2 = old_config.as_ref().and_then(hy2_rule_spec);
     let new_hy2 = hy2_rule_spec(&config);
 
-    let result = execute_differential_commit(
-        root,
-        &config,
-        old_config.as_ref(),
-        &secrets,
-        &previous,
-        &compiled,
-        &meta,
-        &backups,
-        old_hy2.as_ref(),
-        new_hy2.as_ref(),
-        ops,
-        manage_services,
-        inject_failure,
-    );
+    let result = (|| {
+        if let Some((_, staged)) = &staged_cert
+            && external_cert_changed
+        {
+            let cert_base = root.join(VAR_DIR).join("certificates");
+            ops.sync_external_cert(
+                config.tls_sni(),
+                &staged.fullchain,
+                &staged.privkey,
+                &cert_base,
+            )?;
+        }
+        execute_differential_commit(
+            root,
+            &config,
+            old_config.as_ref(),
+            &secrets,
+            &previous,
+            &compiled,
+            &meta,
+            &backups,
+            old_hy2.as_ref(),
+            new_hy2.as_ref(),
+            ops,
+            manage_services,
+            external_cert_changed,
+            inject_failure,
+        )
+    })();
 
     match result {
         Ok((xray_restarted, singbox_restarted, serve_restarted, hy2_rules_updated)) => {
@@ -751,7 +880,10 @@ fn apply_with_keys(
                         let _ = ops.systemctl(&["disable", snap.unit]);
                     }
                     if snap.was_active {
-                        if snap.unit == "vps-sub-meter.service" || !ops.is_active(snap.unit) {
+                        if snap.unit == "vps-sub-meter.service"
+                            || (external_cert_changed && core_uses_certificate(&config, snap.unit))
+                            || !ops.is_active(snap.unit)
+                        {
                             let _ = ops.systemctl(&["restart", snap.unit]);
                         }
                     } else if ops.is_active(snap.unit) {
@@ -786,6 +918,7 @@ fn execute_differential_commit(
     new_hy2: Option<&Hy2RuleSpec>,
     ops: &dyn HostOps,
     manage_services: bool,
+    external_cert_changed: bool,
     inject_failure: Option<FailureStage>,
 ) -> Result<(bool, bool, bool, bool), ApplyError> {
     let xray_json_changed =
@@ -899,6 +1032,9 @@ fn execute_differential_commit(
         ops.verify_serve_ready(root, config, old_serve_pid, true)?;
         true
     } else {
+        if external_cert_changed {
+            ops.systemctl(&["reload", "vps-sub-meter.service"])?;
+        }
         ops.verify_serve_ready(root, config, old_serve_pid, false)?;
         false
     };
@@ -922,17 +1058,23 @@ fn execute_differential_commit(
         root,
         "vps-sub-meter-xray.service",
         compiled.xray_server.is_some(),
-        xray_json_changed || xray_unit_changed,
+        xray_json_changed
+            || xray_unit_changed
+            || (external_cert_changed
+                && core_uses_certificate(config, "vps-sub-meter-xray.service")),
     )?;
     let sb_restarted = reconcile_core_unit(
         ops,
         root,
         "vps-sub-meter-singbox.service",
         compiled.singbox_server.is_some(),
-        sb_json_changed || sb_unit_non_hy2_changed,
+        sb_json_changed
+            || sb_unit_non_hy2_changed
+            || (external_cert_changed
+                && core_uses_certificate(config, "vps-sub-meter-singbox.service")),
     )?;
 
-    if !config.is_ip_mode() {
+    if config.manages_acme() {
         if !ops.is_active("vps-sub-meter-cert-renew.timer")
             || !ops.is_enabled("vps-sub-meter-cert-renew.timer")
         {
@@ -942,7 +1084,7 @@ fn execute_differential_commit(
         && (ops.is_active("vps-sub-meter-cert-renew.timer")
             || ops.is_enabled("vps-sub-meter-cert-renew.timer"))
     {
-        let _ = ops.systemctl(&["disable", "--now", "vps-sub-meter-cert-renew.timer"]);
+        ops.systemctl(&["disable", "--now", "vps-sub-meter-cert-renew.timer"])?;
     }
 
     if inject_failure == Some(FailureStage::AfterServiceSwitch) {
@@ -997,7 +1139,8 @@ fn reconcile_core_unit(
 
 fn preflight_kernels(
     root: &Path,
-    compiled: &CompiledDeployment,
+    xray: Option<&str>,
+    singbox: Option<&str>,
     xray_bin: Option<&Path>,
     sb_bin: Option<&Path>,
 ) -> Result<(), ApplyError> {
@@ -1005,13 +1148,13 @@ fn preflight_kernels(
     let asset_dir = host_state::resolve_xray_asset_dir(root);
     for (doc_opt, bin_opt, is_xray, err_msg) in [
         (
-            &compiled.xray_server,
+            xray,
             xray_bin,
             true,
             "未找到 xray 二进制，请先运行 cores.sh",
         ),
         (
-            &compiled.singbox_server,
+            singbox,
             sb_bin,
             false,
             "未找到 sing-box 二进制，请先运行 cores.sh",
@@ -1034,21 +1177,10 @@ fn preflight_kernels(
 
 fn write_client_bundle(dir: &Path, bundle: &ClientBundle) -> Result<Vec<String>, ApplyError> {
     store::ensure_dir_mode(dir, 0o750)?;
-    let mut files = vec![
-        "clash.yaml".to_owned(),
-        "shadowrocket.txt".to_owned(),
-        "uri.txt".to_owned(),
-    ];
-    store::write_atomic(&dir.join("clash.yaml"), bundle.clash_yaml.as_bytes(), 0o640)?;
-    store::write_atomic(
-        &dir.join("shadowrocket.txt"),
-        bundle.shadowrocket_txt.as_bytes(),
-        0o640,
-    )?;
-    store::write_atomic(&dir.join("uri.txt"), bundle.uri_txt.as_bytes(), 0o640)?;
-    if let Some(sb_client) = &bundle.sing_box_json {
-        store::write_atomic(&dir.join("sing-box.json"), sb_client.as_bytes(), 0o640)?;
-        files.push("sing-box.json".to_owned());
+    let mut files = Vec::new();
+    for (format, body) in bundle.artifacts() {
+        store::write_atomic(&dir.join(format.filename), body.as_bytes(), 0o640)?;
+        files.push(format.filename.to_owned());
     }
     Ok(files)
 }
@@ -1081,7 +1213,10 @@ struct FileBackup {
 }
 
 fn backup(root: &Path, relative: &str, mode: u32) -> std::io::Result<FileBackup> {
-    let path = root.join(relative);
+    backup_path(root.join(relative), mode)
+}
+
+fn backup_path(path: PathBuf, mode: u32) -> std::io::Result<FileBackup> {
     let bytes = match store::read_no_follow(&path) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -1231,40 +1366,21 @@ pub(crate) fn collect_firewall_ports(config: &Config) -> Vec<String> {
             specs.push(spec);
         }
     };
-    if config.is_ip_mode() {
-        if config.server.http_fallback_port > 0 {
-            push(format!("{}/tcp", config.server.http_fallback_port));
+    for listener in config.enabled_listeners().unwrap_or_default() {
+        if listener.bind != "0.0.0.0" || listener.port == 0 || listener.purpose.starts_with("argo-")
+        {
+            continue;
         }
-    } else {
-        if config.server.acme_port > 0 {
-            push(format!("{}/tcp", config.server.acme_port));
-        }
-        if config.server.https_port > 0 {
-            push(format!("{}/tcp", config.server.https_port));
-        }
-    }
-    if let Some(extra) = config.server.extra_https_port
-        && extra > 0
-    {
-        push(format!("{extra}/tcp"));
-    }
-    if config.nodes.vless_reality_pqc.enabled {
-        push(format!("{}/tcp", config.nodes.vless_reality_pqc.port));
-    }
-    if config.nodes.vless_xhttp_pqc.enabled {
-        push(format!("{}/tcp", config.nodes.vless_xhttp_pqc.port));
-    }
-    if config.nodes.anytls_tcp.enabled {
-        push(format!("{}/tcp", config.nodes.anytls_tcp.port));
-    }
-    if config.nodes.hysteria2_hop.enabled {
-        push(format!("{}/udp", config.nodes.hysteria2_hop.port));
-        if let Ok(Some((start, end))) = config.parse_hop_range() {
-            push(format!("{start}:{end}/udp"));
-        }
-    }
-    if config.nodes.tuic_bbr.enabled {
-        push(format!("{}/udp", config.nodes.tuic_bbr.port));
+        let transport = match listener.transport {
+            crate::config::Transport::Tcp => "tcp",
+            crate::config::Transport::Udp => "udp",
+        };
+        let port = listener.port;
+        let spec = match listener.end_port {
+            Some(end) => format!("{port}:{end}/{transport}"),
+            None => format!("{port}/{transport}"),
+        };
+        push(spec);
     }
     specs
 }
@@ -1405,6 +1521,19 @@ mod tests {
             None
         }
         fn fix_permissions(&self, _gen_dir: &Path) {}
+        fn sync_external_cert(
+            &self,
+            sni: &str,
+            cert: &str,
+            key: &str,
+            cert_base: &Path,
+        ) -> Result<(), ApplyError> {
+            let paths = render::external_cert_paths(cert_base, sni);
+            fs::create_dir_all(Path::new(&paths.fullchain).parent().unwrap())?;
+            fs::copy(cert, paths.fullchain)?;
+            fs::copy(key, paths.privkey)?;
+            Ok(())
+        }
         fn verify_serve_ready(
             &self,
             _root: &Path,
@@ -1421,6 +1550,51 @@ mod tests {
                 Err(ApplyError::System(format!("{unit} inactive")))
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_external_certificate_publication_restores_previous_certificate_and_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = Config {
+            domain: "sub.example.com".into(),
+            public_ip: "203.0.113.10".into(),
+            ..crate::config::test_defaults()
+        };
+        cfg.server.cert_mode = crate::config::CertMode::External;
+        let cert_source = root.join("source.pem");
+        let key_source = root.join("source.key");
+        fs::write(&cert_source, "old certificate").unwrap();
+        fs::write(&key_source, "old key").unwrap();
+        cfg.server.external_cert_path = Some(cert_source.to_str().unwrap().into());
+        cfg.server.external_key_path = Some(key_source.to_str().unwrap().into());
+        crate::test_secrets::fixture(&cfg).save(root).unwrap();
+        let ops = FakeHostOps::new();
+        let previous = apply_with_ops(root, Some(cfg.clone()), None, &ops, None).unwrap();
+        assert!(!ops.is_active("vps-sub-meter-cert-renew.timer"));
+        fs::write(&cert_source, "new certificate").unwrap();
+        fs::write(&key_source, "new key").unwrap();
+        let failed = apply_with_ops(
+            root,
+            Some(cfg.clone()),
+            None,
+            &ops,
+            Some(FailureStage::DuringGenerationPublish),
+        );
+        assert!(failed.is_err());
+        let managed = render::cert_paths(root, &cfg);
+        assert_eq!(
+            fs::read_to_string(managed.fullchain).unwrap(),
+            "old certificate"
+        );
+        assert_eq!(fs::read_to_string(managed.privkey).unwrap(), "old key");
+        assert_eq!(Config::load(root).unwrap(), cfg);
+        assert_eq!(
+            store::current_generation(root).unwrap().unwrap().id,
+            previous.generation_id
+        );
+        assert!(ops.is_active("vps-sub-meter.service"));
     }
 
     #[test]

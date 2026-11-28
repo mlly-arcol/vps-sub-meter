@@ -1,6 +1,6 @@
 # 轻量化重构执行计划
 
-适用于 `vps-sub-meter` v2.2.4，代码基线 `5374a3f`。状态为待实施。本文供开发者逐批提交和验收，设计依据见[架构方案](architecture-refactor.zh-CN.md)。
+适用于 `vps-sub-meter` v2.2.4，代码基线 `5374a3f`。1A 至 3A 已提交。3B、4A 与 4B 的证书重载和流量账本变更已完成本地实现。第 0 步基线和第 5 步实机发布验收仍待执行。设计依据见[架构方案](architecture-refactor.zh-CN.md)。
 
 **首个可交付版本优先保护共用 VPS。** 默认安装、升级和卸载只管理项目拥有的文件、服务和网络规则。下一步实现按协议安装内核、可靠应用配置和外部证书，最后根据测量优化空闲开销。保留 Rust 内置 HTTPS、按需启动的面板及 Bash 运维助手。jq、OpenSSL、curl、acme.sh 可继续按需使用；新装、日常服务与预编译 v2 升级支持无 Python 环境，Gen 1/2 的一次性迁移暂时沿用 Python。
 
@@ -88,6 +88,16 @@ cargo test --all-targets
 for script in scripts/*.sh; do bash -n "$script" || exit 1; done
 python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
+
+在一次性 VM 上用同一套规格和负载采集旧版与候选版本的数据。每次使用一个新目录，每组至少采集三轮。采集器保存每个项目服务的 PSS、CPU、内存和可用的 cgroup I/O 计数，并记录采样前后的端口、unit、sysctl、防火墙和外部内核摘要。
+
+```bash
+sudo env VSM_BENCH_SITE_URL=https://site.example.com/ \
+  bash scripts/measure-deployment.sh ./baseline-idle-01 900 5
+sudo bash scripts/check-external-cert-vm.sh https://site.example.com/
+```
+
+第二条命令在部署外部证书后和换证后各运行一次，检查网站与订阅 TLS，以及 ACME 监听计划和续期 timer。部署、换证、回退、卸载全程另从机外持续探测网站、SSH 和既有代理连接。生产签名升级、跨架构发布资产和历史版本回退仍按以下步骤在隔离 VM 记录。
 
 - [ ] **候选包演练**。先在无 Python、无 Cargo 的新 VM 上做预编译安装和 v2 升级；另在历史样例 VM 上做 Gen 1/2 中断迁移。验证 amd64/arm64 发布资产、包内升级脚本公钥、签名失败退出和旧版本恢复。把新端口、证书模式及遗留资源处理方式写入[升级说明](upgrade.md)。
 - [ ] **回退演练**。升级前备好上一版已验证的二进制、配套脚本/模板、受管内核及配置快照。失败时暂停项目切换，恢复配套版本、旧配置与服务状态，并核对订阅、认证、流量连续性及机外探测。特别测试“升级后已吊销 Token、已产生新流量再回退”，保留最新有效凭据状态和账本，避免恢复陈旧授权或抹去新增用量。含密钥的备份仅在测试机受限目录保存。

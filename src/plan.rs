@@ -90,11 +90,19 @@ pub fn build_plan(
         "ip"
     } else if config.xray_fronts_443() {
         "https-shared"
+    } else if config.is_external_cert() {
+        "https-external"
     } else {
         "https"
     };
     let cert_source = if config.is_ip_mode() {
         "self-signed-ip"
+    } else if config.is_external_cert() {
+        if config.external_cert_sources().is_some() {
+            "external-path"
+        } else {
+            "external-imported"
+        }
     } else {
         "managed-acme"
     };
@@ -103,53 +111,29 @@ pub fn build_plan(
     let sb_enabled = config.any_singbox_enabled();
     let argo_enabled = config.argo.enabled;
 
-    let mut xray_reasons = Vec::new();
-    if config.nodes.vless_reality_pqc.enabled {
-        xray_reasons.push("vless_reality_pqc".to_owned());
-    }
-    if config.nodes.vless_xhttp_pqc.enabled {
-        xray_reasons.push("vless_xhttp_pqc".to_owned());
-    }
-    if argo_enabled
-        && config
-            .argo
-            .ws_inbounds
-            .iter()
-            .any(|w| w.engine == crate::config::EngineKind::Xray)
-    {
-        xray_reasons.push("argo.ws_inbounds".to_owned());
-    }
-
-    let mut sb_reasons = Vec::new();
-    if config.nodes.anytls_tcp.enabled {
-        sb_reasons.push("anytls_tcp".to_owned());
-    }
-    if config.nodes.hysteria2_hop.enabled {
-        sb_reasons.push("hysteria2_hop".to_owned());
-    }
-    if config.nodes.tuic_bbr.enabled {
-        sb_reasons.push("tuic_bbr".to_owned());
-    }
-    if argo_enabled
-        && config
-            .argo
-            .ws_inbounds
-            .iter()
-            .any(|w| w.engine == crate::config::EngineKind::SingBox)
-    {
-        sb_reasons.push("argo.ws_inbounds".to_owned());
-    }
+    let reasons = |engine| {
+        let mut nodes: Vec<_> = config
+            .node_views()
+            .into_iter()
+            .filter(|node| node.enabled && node.engine == engine)
+            .map(|node| node.id.as_str().to_owned())
+            .collect();
+        if argo_enabled && config.argo.ws_inbounds.iter().any(|ws| ws.engine == engine) {
+            nodes.push("argo.ws_inbounds".into());
+        }
+        nodes
+    };
 
     let required_cores = vec![
         RequiredCorePlan {
             name: "xray".into(),
             enabled: xray_enabled,
-            reasons: xray_reasons,
+            reasons: reasons(crate::config::EngineKind::Xray),
         },
         RequiredCorePlan {
             name: "sing-box".into(),
             enabled: sb_enabled,
-            reasons: sb_reasons,
+            reasons: reasons(crate::config::EngineKind::SingBox),
         },
         RequiredCorePlan {
             name: "cloudflared".into(),
@@ -269,14 +253,16 @@ pub fn build_plan(
 
     services.push(PlannedService {
         unit: "vps-sub-meter-cert-renew.timer".into(),
-        action: if !config.is_ip_mode() {
+        action: if config.manages_acme() {
             "start"
         } else {
             "stop_disable"
         }
         .into(),
-        reason: if !config.is_ip_mode() {
-            "域名模式需自动续期证书"
+        reason: if config.manages_acme() {
+            "域名模式由项目 ACME 托管并自动续期"
+        } else if config.is_external_cert() {
+            "外部证书模式由证书所属方续期，停用项目 ACME timer"
         } else {
             "IP 模式无需 ACME 自动续期"
         }

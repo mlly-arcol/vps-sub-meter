@@ -308,10 +308,12 @@ fn checkpoint_locked(
     let (rx, tx) = read_iface_counters(root, &config.interface)?;
     let boot_id = read_boot_id(root);
     let next_reset = next_reset_after(config, now)?;
-    let state = match load_state(root)? {
-        Some(mut st)
+    let previous = load_state(root)?;
+    let state = match previous.as_ref() {
+        Some(st)
             if st.interface == config.interface && now.timestamp() < st.cycle_next_reset_ts =>
         {
+            let mut st = st.clone();
             let delta_rx = if st.boot_id == boot_id && rx >= st.baseline_rx {
                 rx - st.baseline_rx
             } else {
@@ -340,7 +342,9 @@ fn checkpoint_locked(
             cycle_next_reset_ts: next_reset,
         },
     };
-    save_state(root, &state)?;
+    if previous.as_ref() != Some(&state) {
+        save_state(root, &state)?;
+    }
     Ok(TrafficSnapshot {
         interface: state.interface,
         upload_bytes: state.accumulated_rx,
@@ -509,6 +513,14 @@ mod tests {
         assert_eq!(s1.upload_bytes, 500);
         assert_eq!(s1.download_bytes, 2000);
         checkpoint_at(dir.path(), &cfg, t0).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let inode = fs::metadata(state_path(dir.path())).unwrap().ino();
+            checkpoint_at(dir.path(), &cfg, t0).unwrap();
+            assert_eq!(fs::metadata(state_path(dir.path())).unwrap().ino(), inode);
+        }
 
         // Reboot resets NIC counters and changes boot_id: accumulated values remain.
         seed_iface(dir.path(), "eth0", "boot-2", 100, 200);

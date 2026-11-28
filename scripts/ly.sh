@@ -670,7 +670,7 @@ collect_core_and_versions() {
 }
 
 detect_cert_summary() {
-  local cfg=$1 domain sni cert subject issuer end_line end_str end_ts now_ts days
+  local cfg=$1 domain mode sni cert subject issuer end_line end_str end_ts now_ts days
   local kind='' days_txt='' auto_suffix=''
   local le_pem acme_pem=''
   DASH_CERT_AUTO_STATE='未知'
@@ -680,12 +680,16 @@ detect_cert_summary() {
   DASH_CERT_RENEW_COUNT=0
 
   domain=$(jq -r '.domain | gsub("^\\s+|\\s+$"; "")' <<<"$cfg" 2>/dev/null || true)
+  mode=$(jq -r '.server.cert_mode // "auto"' <<<"$cfg" 2>/dev/null || true)
   if is_ip_host "$domain"; then
     sni='www.bing.com'
   else
     sni=$domain
   fi
   cert="$prefix/var/lib/vps-sub-meter/certificates/$sni/fullchain.pem"
+  if [[ $mode == external ]]; then
+    cert="$prefix/var/lib/vps-sub-meter/certificates/.external/$sni/fullchain.pem"
+  fi
   if [[ ! -s $cert ]]; then
     DASH_CERT_SUMMARY="$(paint 33 "未签发 ($sni)")"
     return 0
@@ -702,7 +706,9 @@ detect_cert_summary() {
     acme_pem="${prefix}/root/.acme.sh/${sni}/fullchain.cer"
   fi
 
-  if is_ip_host "$domain" || [[ -n $subject && $subject == "$issuer" ]]; then
+  if [[ $mode == external ]]; then
+    kind='外部证书'
+  elif is_ip_host "$domain" || [[ -n $subject && $subject == "$issuer" ]]; then
     kind='自签证书'
   elif [[ $issuer == *"Let's Encrypt"* ]]; then
     if [[ -s $le_pem ]] && cmp -s "$cert" "$le_pem" && [[ -z $acme_pem || ! $(cmp -s "$cert" "$acme_pem"; echo $?) -eq 0 ]]; then
@@ -747,7 +753,7 @@ detect_cert_summary() {
     fi
   fi
 
-  if ! is_ip_host "$domain"; then
+  if [[ $mode != external ]] && ! is_ip_host "$domain"; then
     if [[ $root == / ]] && command -v systemctl >/dev/null 2>&1; then
       DASH_CERT_AUTO_STATE=$(systemctl is-active vps-sub-meter-cert-renew.timer 2>/dev/null || printf 'inactive')
       if [[ $DASH_CERT_AUTO_STATE == active ]]; then
@@ -1187,12 +1193,24 @@ ask_node_port() {
   return 1
 }
 
-direct_nodes=(vless_reality_pqc vless_xhttp_pqc anytls_tcp hysteria2_hop tuic_bbr)
+load_direct_nodes() {
+  local node_ids
+  node_ids=$(vsm config nodes "$@" | jq -r '.[].id') || return 1
+  [[ -n $node_ids ]] || return 1
+  mapfile -t direct_nodes <<<"$node_ids"
+}
+
+print_port_conflicts() {
+  jq -r '.plan.listeners[] | select(.probe_status == "occupied_external")
+    | "端口已占用：\(.bind):\(.port)/\(.transport)（\(.purpose)）"' <<<"$1" >&2
+}
 
 initialize() {
   local current host domain ip interface quota reset_day node candidate email='' mode sni
-  local acme_port https_port
-  local detected default_ip replace=() show=() port_args=() proto_args=() keep_label='使用模板默认端口'
+  local direct_nodes=()
+  load_direct_nodes --defaults || return 1
+  local acme_port https_port cert_args=() ext_cert='' ext_key=''
+  local detected default_ip replace=() show=() port_args=() proto_args=() keep_label='使用模板默认端口' port_choice=1
   menu_heading '初始化 / 重新配置'
   printf '  回车采用方括号中的默认值，输入 0 返回主菜单。\n\n'
   if [[ -e $config_path || -L $config_path ]]; then
@@ -1213,8 +1231,12 @@ initialize() {
       3) proto_args=(--preset=singbox-only) ;;
       4)
         for node in "${direct_nodes[@]}"; do
-          confirm "启用节点 $node" 1 || { proto_args+=("--disable-node=$node"); continue; }
-          proto_args+=("--enable-node=$node")
+          choose 2 "启用节点 $node（1 是 / 2 否 / 0 返回）" 1 || return 0
+          if [[ $answer == 1 ]]; then
+            proto_args+=("--enable-node=$node")
+          else
+            proto_args+=("--disable-node=$node")
+          fi
         done
         ;;
     esac
@@ -1245,10 +1267,36 @@ initialize() {
   elif is_ip_host "$host"; then
     domain=''
     ip=$host
+    cert_args=(--cert-mode=ip)
   else
     domain=$host
     ask '节点使用的公网 IP' "$default_ip" || return 0
     ip=$answer
+    menu_section '证书与 HTTPS 模式'
+    menu_item 1 '项目托管 ACME（默认，使用 ACME 端口 80 申请并自动续期）'
+    menu_item 2 '外部证书（共用 80/443 网站推荐：不占用 80/443，自选 HTTPS 端口与证书路径）'
+    menu_item 0 '返回主菜单'
+    choose 2 '选择域名证书模式' 1 || return 0
+    case $answer in
+      1)
+        cert_args=(--cert-mode=acme)
+        ;;
+      2)
+        local cur_https_port
+        cur_https_port=$(jq -r '.server.https_port // 443' <<<"$current") || return 1
+        [[ $cur_https_port == 443 ]] && cur_https_port=8443
+        ask_port '订阅 HTTPS 监听端口（避开现有网站占用的 443）' "$cur_https_port" || return 0
+        https_port=$answer
+        ext_cert=$(jq -r '.server.external_cert_path // ""' <<<"$current") || return 1
+        ext_key=$(jq -r '.server.external_key_path // ""' <<<"$current") || return 1
+        ask '外部证书 fullchain PEM 路径' "${ext_cert:-/etc/letsencrypt/live/${domain}/fullchain.pem}" || return 0
+        ext_cert=$answer
+        ask '外部私钥 privkey PEM 路径' "${ext_key:-/etc/letsencrypt/live/${domain}/privkey.pem}" || return 0
+        ext_key=$answer
+        cert_args=(--cert-mode=external "--https-port=$https_port" "--external-cert=$ext_cert" "--external-key=$ext_key")
+        if ((${#show[@]} > 0)); then port_choice=2; fi
+        ;;
+    esac
   fi
   quota=$(jq -r '.traffic.monthly_gb' <<<"$current") || return 1
   ask '每月流量 GiB（不限可输入 0.0，0 返回）' "$quota" || return 0
@@ -1261,7 +1309,7 @@ initialize() {
   menu_item 2 '随机分配端口'
   menu_item 3 '逐个设置端口'
   menu_item 0 '返回主菜单'
-  choose 3 '选择端口方案' 1 || return 0
+  choose 3 '选择端口方案' "$port_choice" || return 0
   case $answer in
     1) port_args=(--ports=keep) ;;
     2) port_args=(--ports=random) ;;
@@ -1271,28 +1319,35 @@ initialize() {
       ;;
   esac
   if ! candidate=$(vsm config prepare --domain="$domain" --public-ip="$ip" --interface="$interface" \
-    --monthly-gib="$quota" --reset-day="$reset_day" "${proto_args[@]}" "${port_args[@]}"); then
+    --monthly-gib="$quota" --reset-day="$reset_day" "${cert_args[@]}" "${proto_args[@]}" "${port_args[@]}"); then
     pause_if_interactive
     return 1
   fi
-  local base_rev='' needed_cores='xray,sing-box'
+  local base_rev='' needed_cores='xray,sing-box' cert_src=''
   base_rev=$(jq -r '.base_revision // ""' <<<"$candidate") || return 1
   needed_cores=$(jq -r 'if .plan then ([.plan.required_cores[] | select(.enabled and (.name == "xray" or .name == "sing-box")) | .name] | join(",")) else "xray,sing-box" end' <<<"$candidate") || needed_cores='xray,sing-box'
   [[ -n $needed_cores ]] || needed_cores='none'
   mode=$(jq -r '.mode' <<<"$candidate") || return 1
+  cert_src=$(jq -r '.plan.cert_source // ""' <<<"$candidate") || cert_src=''
   sni=$(jq -r '.tls_sni' <<<"$candidate") || return 1
-  if [[ $mode != ip ]]; then
+  if [[ $mode != ip && $cert_src == managed-acme ]]; then
     ask '证书账户邮箱（首次安装 acme.sh 时使用，回车跳过）' '' || return 0
     email=$answer
   fi
   menu_section '部署预览'
-  jq -r '"部署模式：\(.mode)  网卡：\(.config.interface)  月额度：\(.config.traffic.monthly_gb) GiB  重置日：\(.config.traffic.reset_day)",
+  jq -r '"部署模式：\(.mode)  证书来源：\(.plan.cert_source // "-")  HTTPS端口：\(.config.server.https_port)  网卡：\(.config.interface)  月额度：\(.config.traffic.monthly_gb) GiB  重置日：\(.config.traffic.reset_day)",
     (.config.nodes[] | select(.enabled) | "  \(.name): \(.port)"),
     (if .plan then "  需要内核：\([.plan.required_cores[] | select(.enabled) | .name] | join(", "))  预期常驻进程：\(.plan.expected_resident_processes | length) 个 (\(.plan.expected_resident_processes | join(", ")))" else empty end)' <<<"$candidate" || return 1
+  print_port_conflicts "$candidate" || return 1
   if [[ $mode == ip ]]; then
     printf '警告：未配置域名，订阅使用明文 HTTP。请通过可信渠道导入带证书指纹的客户端配置，或绑定域名启用 HTTPS。\n' >&2
   else
-    printf '订阅协议：HTTPS (https://%s/sub/...)\n' "$sni"
+    https_port=$(jq -r '.config.server.https_port' <<<"$candidate") || return 1
+    if [[ $https_port == 443 ]]; then
+      printf '订阅协议：HTTPS (https://%s/sub/...)\n' "$sni"
+    else
+      printf '订阅协议：HTTPS (https://%s:%s/sub/...)\n' "$sni" "$https_port"
+    fi
   fi
   confirm '确认保存配置并部署' 1 || return 0
 
@@ -1302,7 +1357,7 @@ initialize() {
     if ((rc == 0)); then
       if [[ $mode == ip ]]; then
         "$script_dir/cert.sh" self-signed "$sni" || rc=$?
-      else
+      elif [[ $cert_src == managed-acme ]]; then
         acme_port=$(jq -r '.config.server.acme_port' <<<"$candidate") || rc=$?
         https_port=$(jq -r '.config.server.https_port' <<<"$candidate") || rc=$?
         if ((rc == 0)); then
@@ -1321,7 +1376,8 @@ initialize() {
 
 manage_ports() {
   require_initialized || return 1
-  local current node description index=1 candidate port_args=(--ports=keep) rc=0
+  local current node description index=1 candidate port_args=(--ports=keep) rc=0 direct_nodes=()
+  load_direct_nodes || return 1
   menu_heading '节点端口设置'
   current=$(vsm config show) || { pause_if_interactive; return 1; }
   for node in "${direct_nodes[@]}"; do
@@ -1330,15 +1386,17 @@ manage_ports() {
     menu_item "$index" "$description"
     ((index += 1))
   done
-  menu_item 6 '使用模板默认端口'
-  menu_item 7 '重新随机分配端口'
+  menu_item "$index" '使用模板默认端口'
+  menu_item "$((index + 1))" '重新随机分配端口'
   menu_item 0 '返回主菜单'
-  choose 7 '选择节点或端口方案' 0 || return 0
-  case $answer in
-    [1-5]) ask_node_port "$current" "${direct_nodes[answer-1]}" port_args || return 0 ;;
-    6) port_args=(--ports=defaults) ;;
-    7) port_args=(--ports=random) ;;
-  esac
+  choose "$((index + 1))" '选择节点或端口方案' 0 || return 0
+  if ((answer == index)); then
+    port_args=(--ports=defaults)
+  elif ((answer == index + 1)); then
+    port_args=(--ports=random)
+  else
+    ask_node_port "$current" "${direct_nodes[answer-1]}" port_args || return 0
+  fi
   if ! candidate=$(vsm config prepare "${port_args[@]}"); then
     pause_if_interactive
     return 1
@@ -1827,24 +1885,28 @@ manage_argo() {
 
 manage_domain() {
   require_initialized || return 1
-  local current cur_domain acme_port https_port new_domain email='' candidate mode sni rc=0
+  local current cur_domain cur_mode acme_port https_port new_domain email='' candidate mode sni cert_src ext_cert='' ext_key='' rc=0
   menu_heading '域名与 HTTPS'
   current=$(vsm config show) || { pause_if_interactive; return 1; }
   cur_domain=$(jq -r '.domain | gsub("^\\s+|\\s+$"; "")' <<<"$current") || return 1
+  cur_mode=$(jq -r '.server.cert_mode // "auto"' <<<"$current") || return 1
   acme_port=$(jq -r '.server.acme_port' <<<"$current") || return 1
   https_port=$(jq -r '.server.https_port' <<<"$current") || return 1
 
-  if is_ip_host "$cur_domain"; then
+  if is_ip_host "$cur_domain" || [[ $cur_mode == ip ]]; then
     printf '当前状态: 未配置域名（明文 HTTP 模式，存在泄露风险）\n' >&2
+  elif [[ $cur_mode == external ]]; then
+    printf '当前域名: %s（HTTPS 外部证书模式，端口 %s）\n' "$cur_domain" "$https_port" >&2
   else
-    printf '当前域名: %s（HTTPS 加密模式）\n' "$cur_domain" >&2
+    printf '当前域名: %s（HTTPS ACME 托管模式，端口 %s）\n' "$cur_domain" "$https_port" >&2
   fi
 
   printf '\n'
-  menu_item 1 '绑定 / 更换域名并启用 HTTPS'
-  menu_item 2 '同步或续期当前证书'
+  menu_item 1 '绑定 / 更换域名 (ACME 托管证书)'
+  menu_item 2 '绑定 / 切换为外部证书模式（共用 80/443 网站推荐）'
+  menu_item 3 '同步/续期 ACME 证书 或 更新外部证书'
   menu_item 0 '返回主菜单'
-  choose 2 '选择域名操作' 1 || return 0
+  choose 3 '选择域名操作' 1 || return 0
   case $answer in
     1)
       ask '输入已解析到本机的域名（用于启用 HTTPS）' "$cur_domain" || return 0
@@ -1856,7 +1918,7 @@ manage_domain() {
       fi
       ask '证书账户邮箱（首次安装 acme.sh 时使用，回车跳过）' '' || return 0
       email=$answer
-      if ! candidate=$(vsm config prepare --domain="$new_domain" --ports=keep); then
+      if ! candidate=$(vsm config prepare --domain="$new_domain" --cert-mode=acme --ports=keep); then
         pause_if_interactive
         return 1
       fi
@@ -1866,7 +1928,7 @@ manage_domain() {
       sni=$(jq -r '.tls_sni' <<<"$candidate") || return 1
       acme_port=$(jq -r '.config.server.acme_port' <<<"$candidate") || return 1
       https_port=$(jq -r '.config.server.https_port' <<<"$candidate") || return 1
-      printf '订阅模式：%s  订阅域名：%s  (https://%s/sub/...)\n' "$mode" "$sni" "$sni" >&2
+      printf '订阅模式：%s  订阅域名：%s\n' "$mode" "$sni" >&2
       confirm '确认保存域名配置、签发/同步 TLS 证书并启用 HTTPS' 1 || return 0
       if [[ $root == / ]]; then
         "$script_dir/net.sh" sync-ufw "${acme_port}/tcp" "${https_port}/tcp" || true
@@ -1879,17 +1941,76 @@ manage_domain() {
       return "$rc"
       ;;
     2)
-      if is_ip_host "$cur_domain"; then
-        printf '尚未配置域名，请先选择 1 绑定域名。\n' >&2
+      ask '输入已解析到本机的域名' "$cur_domain" || return 0
+      new_domain=$answer
+      if is_ip_host "$new_domain"; then
+        printf '请输入有效域名（不能为纯 IP）。\n' >&2
         pause_if_interactive
         return 1
       fi
-      confirm "确认检查并续期域名证书 ($cur_domain)" 2 || return 0
-      if [[ $root == / ]]; then
-        "$script_dir/net.sh" sync-ufw "${acme_port}/tcp" "${https_port}/tcp" || true
-        "$script_dir/cert.sh" renew "$cur_domain" || rc=$?
+      local suggested_https=$https_port
+      [[ $suggested_https == 443 ]] && suggested_https=8443
+      ask_port '订阅 HTTPS 监听端口（避开现有网站 443）' "$suggested_https" || return 0
+      https_port=$answer
+      ext_cert=$(jq -r '.server.external_cert_path // ""' <<<"$current") || return 1
+      ext_key=$(jq -r '.server.external_key_path // ""' <<<"$current") || return 1
+      ask '外部证书 fullchain PEM 路径' "${ext_cert:-/etc/letsencrypt/live/${new_domain}/fullchain.pem}" || return 0
+      ext_cert=$answer
+      ask '外部私钥 privkey PEM 路径' "${ext_key:-/etc/letsencrypt/live/${new_domain}/privkey.pem}" || return 0
+      ext_key=$answer
+      local reality_args=() reality_port
+      if jq -e '.nodes.vless_reality_pqc.enabled' <<<"$current" >/dev/null; then
+        reality_port=$(jq -r '.nodes.vless_reality_pqc.port' <<<"$current") || return 1
+        [[ $reality_port == 443 ]] && reality_port=24443
+        ask_port 'REALITY 监听端口' "$reality_port" || return 0
+        reality_args=("--port=vless_reality_pqc=$answer")
+      fi
+      if ! candidate=$(vsm config prepare --domain="$new_domain" --cert-mode=external --https-port="$https_port" \
+        --external-cert="$ext_cert" --external-key="$ext_key" --ports=keep "${reality_args[@]}"); then
         pause_if_interactive
-        return "$rc"
+        return 1
+      fi
+      local base_rev=''
+      base_rev=$(jq -r '.base_revision // ""' <<<"$candidate") || return 1
+      mode=$(jq -r '.mode' <<<"$candidate") || return 1
+      sni=$(jq -r '.tls_sni' <<<"$candidate") || return 1
+      cert_src=$(jq -r '.plan.cert_source // "external"' <<<"$candidate") || cert_src='external'
+      printf '订阅模式：%s  证书来源：%s  URL：https://%s:%s/sub/...\n' "$mode" "$cert_src" "$sni" "$https_port" >&2
+      print_port_conflicts "$candidate" || return 1
+      confirm '确认校验并导入外部证书、关闭 ACME 监听并应用 HTTPS 配置' 1 || return 0
+      if ((rc == 0)); then
+        jq -c '.config' <<<"$candidate" | vsm config apply --if-revision "$base_rev" || rc=$?
+      fi
+      pause_if_interactive
+      return "$rc"
+      ;;
+    3)
+      if is_ip_host "$cur_domain" || [[ $cur_mode == ip ]]; then
+        printf '尚未配置域名，请先选择 1 或 2 绑定域名。\n' >&2
+        pause_if_interactive
+        return 1
+      fi
+      if [[ $cur_mode == external ]]; then
+        ext_cert=$(jq -r '.server.external_cert_path // ""' <<<"$current") || return 1
+        ext_key=$(jq -r '.server.external_key_path // ""' <<<"$current") || return 1
+        ask '外部证书 fullchain PEM 路径' "${ext_cert:-/etc/letsencrypt/live/${cur_domain}/fullchain.pem}" || return 0
+        ext_cert=$answer
+        ask '外部私钥 privkey PEM 路径' "${ext_key:-/etc/letsencrypt/live/${cur_domain}/privkey.pem}" || return 0
+        ext_key=$answer
+        confirm "确认校验并导入外部证书 ($cur_domain)" 2 || return 0
+        if [[ $root == / ]]; then
+          "$script_dir/cert.sh" import-external "$cur_domain" "$ext_cert" "$ext_key" || rc=$?
+          pause_if_interactive
+          return "$rc"
+        fi
+      else
+        confirm "确认检查并续期域名证书 ($cur_domain)" 2 || return 0
+        if [[ $root == / ]]; then
+          "$script_dir/net.sh" sync-ufw "${acme_port}/tcp" "${https_port}/tcp" || true
+          "$script_dir/cert.sh" renew "$cur_domain" || rc=$?
+          pause_if_interactive
+          return "$rc"
+        fi
       fi
       ;;
   esac
@@ -1897,21 +2018,27 @@ manage_domain() {
 
 manage_certificate() {
   require_initialized || return 1
-  local config domain sni email acme_port https_port last=1 rc=0
+  local config domain cert_mode sni email acme_port https_port ext_cert='' ext_key='' last=1 rc=0
   menu_heading '证书管理'
   config=$(vsm config show) || { pause_if_interactive; return 1; }
   domain=$(jq -r '.domain | gsub("^\\s+|\\s+$"; "")' <<<"$config") || return 1
+  cert_mode=$(jq -r '.server.cert_mode // "auto"' <<<"$config") || return 1
   acme_port=$(jq -r '.server.acme_port' <<<"$config") || return 1
   https_port=$(jq -r '.server.https_port' <<<"$config") || return 1
-  if is_ip_host "$domain"; then
+  if is_ip_host "$domain" || [[ $cert_mode == ip ]]; then
     sni=www.bing.com
   else
     sni=$domain
   fi
-  printf '当前证书名称：%s\n' "$sni"
-  bash "$script_dir/cert.sh" status --root "$root" "$sni" || true
+  printf '当前证书名称：%s  模式：%s\n' "$sni" "$cert_mode"
+  local status_args=(--root "$root")
+  if [[ $cert_mode == external ]]; then status_args+=(--external); fi
+  bash "$script_dir/cert.sh" status "${status_args[@]}" "$sni" || true
   printf '\n'
-  if ! is_ip_host "$domain"; then
+  if [[ $cert_mode == external ]] && ! is_ip_host "$domain"; then
+    menu_item 1 '校验并导入 / 更新外部证书'
+    last=1
+  elif ! is_ip_host "$domain" && [[ $cert_mode != ip ]]; then
     menu_item 1 '续期当前域名证书'
     menu_item 2 '同步已有 ACME 证书'
     menu_item 3 "申请或复用 Let's Encrypt 证书"
@@ -1930,7 +2057,20 @@ manage_certificate() {
   choose "$last" '选择证书操作' 0 || return 0
   case $answer in
     1)
-      if ! is_ip_host "$domain"; then
+      if [[ $cert_mode == external ]] && ! is_ip_host "$domain"; then
+        ext_cert=$(jq -r '.server.external_cert_path // ""' <<<"$config") || return 1
+        ext_key=$(jq -r '.server.external_key_path // ""' <<<"$config") || return 1
+        ask '外部证书 fullchain PEM 路径' "${ext_cert:-/etc/letsencrypt/live/${sni}/fullchain.pem}" || return 0
+        ext_cert=$answer
+        ask '外部私钥 privkey PEM 路径' "${ext_key:-/etc/letsencrypt/live/${sni}/privkey.pem}" || return 0
+        ext_key=$answer
+        confirm "确认校验并导入外部证书 ($sni)" 2 || return 0
+        if [[ $root == / ]]; then
+          bash "$script_dir/cert.sh" import-external "$sni" "$ext_cert" "$ext_key" || rc=$?
+          pause_if_interactive
+          return "$rc"
+        fi
+      elif ! is_ip_host "$domain" && [[ $cert_mode != ip ]]; then
         confirm '确认检查并续期证书' 2 || return 0
         if [[ $root == / ]]; then
           "$script_dir/net.sh" sync-ufw "${acme_port}/tcp" "${https_port}/tcp" || true

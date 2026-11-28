@@ -24,6 +24,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::config::{Config, pct};
 use crate::qr;
+use crate::render::ARTIFACT_FORMATS;
 use crate::store::{self, GenerationMeta, SERVE_AUTH_REL, ServeAuth};
 use crate::traffic::{self, TrafficSnapshot};
 
@@ -235,7 +236,7 @@ pub struct BoundServer {
 enum BoundListeners {
     Ip(TcpListener),
     Domain {
-        acme: TcpListener,
+        acme: Option<TcpListener>,
         primary: TcpListener,
         extra: Option<TcpListener>,
     },
@@ -261,9 +262,14 @@ pub async fn bind_server(
         });
     }
 
-    let acme_addr: SocketAddr = ([0, 0, 0, 0], config.server.acme_port).into();
-    let acme_listener = TcpListener::bind(acme_addr).await?;
-    bound_addrs.push(acme_listener.local_addr()?.to_string());
+    let acme_listener = if config.manages_acme() {
+        let acme_addr: SocketAddr = ([0, 0, 0, 0], config.server.acme_port).into();
+        let listener = TcpListener::bind(acme_addr).await?;
+        bound_addrs.push(listener.local_addr()?.to_string());
+        Some(listener)
+    } else {
+        None
+    };
 
     let primary_addr: SocketAddr = if config.xray_fronts_443() {
         ([127, 0, 0, 1], config.server.loopback_https_port).into()
@@ -282,15 +288,15 @@ pub async fn bind_server(
         None
     };
 
-    let cert_dir = root
-        .join("var/lib/vps-sub-meter/certificates")
-        .join(config.tls_sni());
-    let initial_tls = load_rustls_config(
-        &cert_dir.join("fullchain.pem"),
-        &cert_dir.join("privkey.pem"),
-    )
-    .ok()
-    .map(Arc::new);
+    let cert = crate::render::cert_paths(&root, &config);
+    let initial_tls = match load_rustls_config(Path::new(&cert.fullchain), Path::new(&cert.privkey))
+    {
+        Ok(tls) => Some(Arc::new(tls)),
+        Err(error) if config.is_external_cert() => {
+            return Err(format!("无法加载外部证书: {error}").into());
+        }
+        Err(_) => None,
+    };
     let tls_ready = initial_tls.is_some();
     let (tls_tx, tls_rx) = watch::channel(initial_tls);
 
@@ -319,6 +325,8 @@ async fn run_bound_server(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let root = bound.root.clone();
     let config = bound.config.clone();
+    #[cfg(unix)]
+    let tls_reload = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let budget = Arc::new(Mutex::new(IpBudget::new()));
     let mut handles = Vec::new();
 
@@ -364,22 +372,31 @@ async fn run_bound_server(
             primary,
             extra,
         } => {
-            eprintln!(
-                "vps-sub-meter listening ACME HTTP on {}",
-                acme.local_addr()?
-            );
-            handles.push(tokio::spawn(accept_loop(
-                acme,
-                LoopMode::Acme { root: root.clone() },
-                true,
-            )));
+            if let Some(acme_listener) = acme {
+                eprintln!(
+                    "vps-sub-meter listening ACME HTTP on {}",
+                    acme_listener.local_addr()?
+                );
+                handles.push(tokio::spawn(accept_loop(
+                    acme_listener,
+                    LoopMode::Acme { root: root.clone() },
+                    true,
+                )));
+            }
 
             let tls_rx = bound.tls_rx.take().expect("tls_rx initialized");
             let tls_tx = bound.tls_tx.take().expect("tls_tx initialized");
-            let tls_root = root.clone();
+            let cert = crate::render::cert_paths(&root, &config);
             let tls_sni = config.tls_sni().to_owned();
             tokio::spawn(async move {
-                watch_tls_material(tls_root, tls_sni, tls_tx).await;
+                watch_tls_material(
+                    cert,
+                    tls_sni,
+                    tls_tx,
+                    #[cfg(unix)]
+                    tls_reload,
+                )
+                .await;
             });
 
             eprintln!("vps-sub-meter listening HTTPS on {}", primary.local_addr()?);
@@ -558,38 +575,45 @@ async fn accept_loop(listener: TcpListener, mode: LoopMode, per_peer: bool) {
 }
 
 async fn watch_tls_material(
-    root: PathBuf,
+    cert: crate::render::CertPaths,
     sni: String,
     tx: watch::Sender<Option<Arc<rustls::ServerConfig>>>,
+    #[cfg(unix)] mut reload: tokio::signal::unix::Signal,
 ) {
-    let dir = root.join("var/lib/vps-sub-meter/certificates").join(&sni);
-    let cert_path = dir.join("fullchain.pem");
-    let key_path = dir.join("privkey.pem");
+    let cert_path = Path::new(&cert.fullchain);
+    let key_path = Path::new(&cert.privkey);
     let mut last_stamp: Option<(SystemTime, u64, SystemTime, u64)> = None;
     loop {
         let stamp = (
-            fs::metadata(&cert_path)
+            fs::metadata(cert_path)
                 .ok()
                 .and_then(|m| Some((m.modified().ok()?, m.len()))),
-            fs::metadata(&key_path)
+            fs::metadata(key_path)
                 .ok()
                 .and_then(|m| Some((m.modified().ok()?, m.len()))),
         );
         if let (Some((cm, cl)), Some((km, kl))) = stamp {
             let cur = (cm, cl, km, kl);
             if last_stamp != Some(cur)
-                && let Ok(cfg) = load_rustls_config(&cert_path, &key_path)
+                && let Ok(cfg) = load_rustls_config(cert_path, key_path)
             {
                 tx.send_replace(Some(Arc::new(cfg)));
                 last_stamp = Some(cur);
                 eprintln!("TLS certificate loaded/reloaded for {sni}");
             }
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        let fallback = tokio::time::sleep(Duration::from_secs(1));
+        #[cfg(unix)]
+        tokio::select! {
+            _ = fallback => {}
+            _ = reload.recv() => last_stamp = None,
+        }
+        #[cfg(not(unix))]
+        fallback.await;
     }
 }
 
-fn load_rustls_config(
+pub(crate) fn load_rustls_config(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<rustls::ServerConfig, Box<dyn std::error::Error + Send + Sync>> {
@@ -759,62 +783,45 @@ fn serve_route(
     let title_b64 = format!("base64:{}", STANDARD.encode(profile_title.as_bytes()));
     let index_url = format!("{base_url}/index");
 
-    let has_singbox = if is_argo {
-        gen_meta.argo_files.iter().any(|f| f == "sing-box.json")
-    } else {
-        !gen_meta.singbox_nodes.is_empty()
-    };
-
-    match tail {
-        "clash.yaml" => serve_artifact(
-            root,
-            &gen_meta.id,
-            is_argo,
-            "clash.yaml",
-            "text/yaml; charset=utf-8",
-            Some("vsm-clash.yaml"),
-            Some(&title_b64),
-            Some(&index_url),
-            userinfo,
-        ),
-        "sing-box.json" => {
-            if !has_singbox {
-                return plain_status(StatusCode::NOT_FOUND, b"No compatible sing-box nodes\n");
-            }
-            serve_artifact(
-                root,
-                &gen_meta.id,
-                is_argo,
-                "sing-box.json",
-                "application/json; charset=utf-8",
-                Some("sing-box.json"),
-                Some(&title_b64),
-                Some(&index_url),
-                userinfo,
-            )
+    let published = |format: &crate::render::ArtifactFormat| format.is_published(gen_meta, is_argo);
+    if let Some(format) = ARTIFACT_FORMATS
+        .iter()
+        .find(|format| format.filename == tail)
+    {
+        if !published(format) {
+            let message: &[u8] = if format.id == "sing_box" {
+                b"No compatible sing-box nodes\n"
+            } else {
+                b"Not Found\n"
+            };
+            return plain_status(StatusCode::NOT_FOUND, message);
         }
-        "shadowrocket.txt" => serve_artifact(
+        return serve_artifact(
             root,
             &gen_meta.id,
             is_argo,
-            "shadowrocket.txt",
-            "text/plain; charset=utf-8",
-            Some("shadowrocket.txt"),
-            Some(&title_b64),
-            Some(&index_url),
+            format.filename,
+            format.mime,
+            format.attachment,
+            format.attachment.map(|_| title_b64.as_str()),
+            format.attachment.map(|_| index_url.as_str()),
             userinfo,
-        ),
-        "uri.txt" => serve_artifact(
-            root,
-            &gen_meta.id,
-            is_argo,
-            "uri.txt",
-            "text/plain; charset=utf-8",
-            None,
-            None,
-            None,
-            userinfo,
-        ),
+        );
+    }
+    let import = tail == "qr/shadowrocket-sub.svg";
+    if let Some(format) = ARTIFACT_FORMATS
+        .iter()
+        .find(|format| format.qr_route == tail || (import && format.id == "shadowrocket"))
+        && published(format)
+    {
+        let payload = format.qr_payload(&format.url(base_url), profile_title, import);
+        return render_qr_response(&payload, is_argo);
+    }
+
+    let has_singbox = ARTIFACT_FORMATS
+        .iter()
+        .any(|format| format.id == "sing_box" && published(format));
+    match tail {
         "" | "index" => {
             let uri_txt = store::read_generation_file(root, &gen_meta.id, is_argo, "uri.txt")
                 .ok()
@@ -841,30 +848,6 @@ fn serve_route(
                 is_argo,
             )
         }
-        "qr/clash.svg" => render_qr_response(&format!("{base_url}/clash.yaml"), is_argo),
-        "qr/sing-box.svg" => {
-            if !has_singbox {
-                return plain_status(StatusCode::NOT_FOUND, b"Not Found\n");
-            }
-            let payload = format!(
-                "sing-box://import-remote-profile?url={}#{}",
-                pct(&format!("{base_url}/sing-box.json")),
-                pct(profile_title)
-            );
-            render_qr_response(&payload, is_argo)
-        }
-        "qr/shadowrocket.svg" => {
-            render_qr_response(&format!("{base_url}/shadowrocket.txt"), is_argo)
-        }
-        "qr/shadowrocket-sub.svg" => {
-            let sr_sub = format!(
-                "sub://{}#{}",
-                STANDARD.encode(format!("{base_url}/shadowrocket.txt").as_bytes()),
-                pct(profile_title)
-            );
-            render_qr_response(&sr_sub, is_argo)
-        }
-        "qr/uri.svg" => render_qr_response(&format!("{base_url}/uri.txt"), is_argo),
         _ => plain_status(StatusCode::NOT_FOUND, b"Not Found\n"),
     }
 }
@@ -1259,6 +1242,20 @@ mod tests {
             "noindex, nofollow"
         );
         assert!(ok.body().size_hint().exact().unwrap() > 100);
+
+        let fixture = route_request(
+            &Method::GET,
+            &format!("/sub/{token}/fixture.txt"),
+            None,
+            &direct_state,
+            None,
+        );
+        assert_eq!(fixture.status(), StatusCode::OK);
+        assert_eq!(
+            fixture.headers()["Content-Type"],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(fixture.body().size_hint().exact(), Some(15));
 
         let head = route_request(
             &Method::HEAD,

@@ -361,12 +361,13 @@ fn bash_menu_cancels_before_writes_and_reuses_previewed_ports() {
 
     let inputs = [
         "1\n",
+        "3\n",
         "sub.example.com\n",
         "203.0.113.20\n",
         "\n",
         "\n",
-        "2\n",
         "\n",
+        "2\n",
         "\n",
     ];
     let mut prefix = String::new();
@@ -385,7 +386,7 @@ fn bash_menu_cancels_before_writes_and_reuses_previewed_ports() {
         prefix.push_str(input);
     }
 
-    let output = run_menu(&format!("{prefix}0\n"));
+    let output = run_menu(&format!("{prefix}1\n0\n"));
     assert!(output.status.success());
     assert!(output.stderr.is_empty() || !String::from_utf8_lossy(&output.stderr).contains("错误:"));
     let screen = String::from_utf8(output.stdout).unwrap();
@@ -393,7 +394,9 @@ fn bash_menu_cancels_before_writes_and_reuses_previewed_ports() {
     for node in config["nodes"].as_object().unwrap().values() {
         let name = node["name"].as_str().unwrap();
         let port = node["port"].as_u64().unwrap();
-        assert!(screen.contains(&format!("{name}: {port}")));
+        if node["enabled"] == true {
+            assert!(screen.contains(&format!("{name}: {port}")));
+        }
         if name == "vless-reality-pqc" {
             assert_eq!(port, 443);
         } else {
@@ -790,7 +793,6 @@ fn uninstall_script_cleans_sandbox_and_respects_keep_flags() {
         "etc/systemd/system/vps-sub-meter.service",
         "etc/systemd/system/vps-sub-meter-cert-renew.service",
         "etc/systemd/system/vps-sub-meter-cert-renew.timer",
-        "etc/sysctl.d/99-vps-sub-meter.conf",
         "etc/letsencrypt/renewal-hooks/deploy/vps-sub-meter-deploy-hook",
         "etc/cloudflared/vps-sub-meter-argo.token",
         "var/lib/vps-sub-meter/generations",
@@ -800,7 +802,14 @@ fn uninstall_script_cleans_sandbox_and_respects_keep_flags() {
         assert!(!sandbox.root().join(removed).exists(), "{removed}");
     }
 
-    // 3. 默认彻底卸载：自动备份后清理配置、账本与内核，但仍保留 Let's Encrypt 证书
+    assert!(
+        sandbox
+            .root()
+            .join("etc/sysctl.d/99-vps-sub-meter.conf")
+            .exists()
+    );
+
+    // 3. 默认卸载会备份配置和账本，并保留无归属记录的宿主资源。
     let full_sandbox = Sandbox::new();
     seed_sandbox(&full_sandbox);
     let full = run_uninstall(&full_sandbox, &["--yes"], None);
@@ -811,15 +820,15 @@ fn uninstall_script_cleans_sandbox_and_respects_keep_flags() {
     );
     assert!(!full_sandbox.root().join("etc/vps-sub-meter").exists());
     assert!(!full_sandbox.root().join("var/lib/vps-sub-meter").exists());
-    assert!(!full_sandbox.root().join("usr/local/bin/xray").exists());
-    assert!(!full_sandbox.root().join("usr/local/bin/sing-box").exists());
+    assert!(full_sandbox.root().join("usr/local/bin/xray").exists());
+    assert!(full_sandbox.root().join("usr/local/bin/sing-box").exists());
     assert!(
-        !full_sandbox
+        full_sandbox
             .root()
             .join("usr/local/bin/cloudflared")
             .exists()
     );
-    assert!(!full_sandbox.root().join("usr/local/share/xray").exists());
+    assert!(full_sandbox.root().join("usr/local/share/xray").exists());
     assert!(
         full_sandbox
             .root()
@@ -1107,4 +1116,187 @@ fn prepare_presets_and_plan_compute_exact_required_cores_and_resident_process_co
     assert_eq!(argo_procs.len(), 4);
     assert!(argo_procs.iter().any(|p| p == "cloudflared"));
     assert!(argo_procs.iter().any(|p| p == "xray"));
+}
+
+#[test]
+fn prepare_external_cert_mode_omits_acme_listener_and_disables_renew_timer() {
+    let sandbox = Sandbox::new();
+    let prep = sandbox.prepare(&[
+        "--preset",
+        "singbox-only",
+        "--cert-mode",
+        "external",
+        "--https-port",
+        "8443",
+        "--external-cert",
+        "/etc/letsencrypt/live/sub.example.com/fullchain.pem",
+        "--external-key",
+        "/etc/letsencrypt/live/sub.example.com/privkey.pem",
+        "--ports",
+        "keep",
+    ]);
+    assert_eq!(prep["mode"], "https-external");
+    assert_eq!(prep["plan"]["cert_source"], "external-path");
+    let listeners = prep["plan"]["listeners"].as_array().unwrap();
+    assert!(listeners.iter().all(|l| l["purpose"] != "acme-http01"));
+    assert!(
+        listeners
+            .iter()
+            .any(|l| l["purpose"] == "https" && l["port"] == 8443)
+    );
+    let services = prep["plan"]["services"].as_array().unwrap();
+    let timer = services
+        .iter()
+        .find(|s| s["unit"] == "vps-sub-meter-cert-renew.timer")
+        .unwrap();
+    assert_eq!(timer["action"], "stop_disable");
+
+    sandbox.ok(&["config", "apply"], Some(&prep["config"]));
+    let links = sandbox.json(&["sub", "--json"]);
+    assert!(
+        links["direct"]["clash"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://sub.example.com:8443/sub/")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn external_certificate_serves_https_and_reloads_while_acme_port_is_occupied() {
+    use std::net::TcpListener;
+    use std::process::Child;
+    use std::time::{Duration, Instant};
+    use vps_sub_meter::{config::Config, render};
+
+    struct Running(Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let sandbox = Sandbox::new();
+    let website = TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    let https = TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    let acme_port = website.local_addr().unwrap().port();
+    let https_port = https.local_addr().unwrap().port();
+    let mut candidate = sandbox.prepare(&[
+        "--preset",
+        "singbox-only",
+        "--cert-mode",
+        "external",
+        "--ports",
+        "keep",
+    ])["config"]
+        .clone();
+    candidate["server"]["https_port"] = json!(https_port);
+    candidate["server"]["acme_port"] = json!(acme_port);
+    let config: Config = serde_json::from_value(candidate.clone()).unwrap();
+    sandbox.ok(&["config", "apply"], Some(&candidate));
+    let links = sandbox.json(&["sub", "--json"]);
+    let url = links["direct"]["clash"].as_str().unwrap();
+
+    let managed = render::cert_paths(sandbox.root(), &config);
+    fs::create_dir_all(Path::new(&managed.fullchain).parent().unwrap()).unwrap();
+    let issue = |label: &str| {
+        let cert = sandbox.root().join(format!("{label}.pem"));
+        let key = sandbox.root().join(format!("{label}.key"));
+        let output = Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=sub.example.com",
+                "-addext",
+                "subjectAltName=DNS:sub.example.com",
+            ])
+            .arg("-out")
+            .arg(&cert)
+            .arg("-keyout")
+            .arg(&key)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (cert, key)
+    };
+    let load = |cert: &Path, key: &Path| {
+        fs::copy(cert, &managed.fullchain).unwrap();
+        fs::copy(key, &managed.privkey).unwrap();
+    };
+    let fetch_using = |cert: &Path| {
+        let addr = format!("sub.example.com:{https_port}:127.0.0.1");
+        let output = Command::new("curl")
+            .args([
+                "--noproxy",
+                "*",
+                "--fail",
+                "--silent",
+                "--max-time",
+                "1",
+                "--resolve",
+                &addr,
+                "--cacert",
+            ])
+            .arg(cert)
+            .arg(url)
+            .output()
+            .unwrap();
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("proxies:")
+    };
+    let wait_for = |cert: &Path| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if fetch_using(cert) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("订阅服务未使用证书 {}", cert.display());
+    };
+    let (first, first_key) = issue("first");
+    load(&first, &first_key);
+    drop(https);
+    let mut running = Running(
+        Command::new(env!("CARGO_BIN_EXE_vps-sub-meter"))
+            .arg("--root")
+            .arg(sandbox.root())
+            .arg("serve")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for(&first);
+
+    let (second, second_key) = issue("second");
+    load(&second, &second_key);
+    let signal = || {
+        assert!(
+            Command::new("kill")
+                .args(["-HUP", &running.0.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    signal();
+    wait_for(&second);
+    assert!(!fetch_using(&first));
+    fs::write(&managed.privkey, "invalid PEM").unwrap();
+    signal();
+    assert!(fetch_using(&second));
+    assert!(running.0.try_wait().unwrap().is_none());
 }

@@ -632,6 +632,7 @@ fi
 
 # 5. Reconcile certificates & cleanly retire Gen 1 / Gen 2 services before `vsm apply`
 DOMAIN_VAL=$(awk -F'"' '/^domain[[:space:]]*=/{print $2; exit}' /etc/vps-sub-meter/config.toml || true)
+CERT_MODE=$(/usr/local/bin/vsm config show | jq -r '.server.cert_mode // "auto"')
 PUBLIC_IP_VAL=$(awk -F'"' '/^public_ip[[:space:]]*=/{print $2; exit}' /etc/vps-sub-meter/config.toml || true)
 LEGACY_CERT_MODE=""
 if [[ -r /etc/sbctl/config.toml ]]; then
@@ -641,11 +642,7 @@ fi
 cert_pair_valid() {
   local sni=$1
   local dir="/var/lib/vps-sub-meter/certificates/${sni}"
-  [[ -s "${dir}/fullchain.pem" && -s "${dir}/privkey.pem" ]] || return 1
-  local p1 p2
-  p1=$(openssl x509 -in "${dir}/fullchain.pem" -noout -pubkey 2>/dev/null | openssl md5 2>/dev/null || true)
-  p2=$(openssl pkey -in "${dir}/privkey.pem" -pubout 2>/dev/null | openssl md5 2>/dev/null || true)
-  [[ -n "$p1" && "$p1" == "$p2" ]]
+  bash /usr/local/lib/vps-sub-meter/cert.sh validate-pair "$sni" "${dir}/fullchain.pem" "${dir}/privkey.pem"
 }
 
 import_legacy_sbctl_cert() {
@@ -746,7 +743,9 @@ elif [[ "$EXISTING_GEN" == "sub-srv-v1" ]]; then
   fi
 fi
 
-if [[ -z "$DOMAIN_VAL" ]]; then
+if [[ "$CERT_MODE" == external ]]; then
+  echo "外部证书将随配置事务校验并同步。"
+elif [[ -z "$DOMAIN_VAL" ]]; then
   if ! cert_pair_valid "www.bing.com"; then
     rm -f /var/lib/vps-sub-meter/certificates/www.bing.com/{fullchain,privkey}.pem
     bash /usr/local/lib/vps-sub-meter/cert.sh self-signed "www.bing.com"

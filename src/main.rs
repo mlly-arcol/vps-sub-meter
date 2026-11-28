@@ -258,7 +258,7 @@ fn run(root: &Path, command: Commands) -> Result<(), String> {
                     );
                 }
             }
-            if !cfg.is_ip_mode()
+            if cfg.manages_acme()
                 && let Some(rec) = store::read_cert_renew_status_for_domain(root, cfg.tls_sni())
                 && rec.status == "failed"
             {

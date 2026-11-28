@@ -85,7 +85,8 @@ fix_perms_and_reload() {
   local domain=${1:?missing domain}
   fix_perms_only "$domain"
   if [[ "$VSM_ROOT" == "/" ]] && command -v systemctl >/dev/null 2>&1; then
-    systemctl try-restart vps-sub-meter.service 2>/dev/null || true
+    if [[ $(read_configured_cert_mode) == external ]]; then return 0; fi
+    systemctl try-reload-or-restart vps-sub-meter.service 2>/dev/null || true
     systemctl try-restart vps-sub-meter-xray.service 2>/dev/null || true
     systemctl try-restart vps-sub-meter-singbox.service 2>/dev/null || true
   fi
@@ -227,6 +228,99 @@ cert_pair_identical() {
   [[ -s "$a" && -s "$b" ]] && cmp -s "$a" "$b"
 }
 
+validate_cert_pair_files() {
+  local domain=${1:?missing domain}
+  local cert_path=${2:?missing cert_path}
+  local key_path=${3:?missing key_path}
+
+  if [[ ! -f "$cert_path" || ! -r "$cert_path" || ! -s "$cert_path" ]]; then
+    echo "证书文件不存在、不可读或为空: ${cert_path}" >&2
+    return 1
+  fi
+  if [[ ! -f "$key_path" || ! -r "$key_path" || ! -s "$key_path" ]]; then
+    echo "私钥文件不存在、不可读或为空: ${key_path}" >&2
+    return 1
+  fi
+  if ! openssl x509 -in "$cert_path" -noout >/dev/null 2>&1; then
+    echo "证书无法解析为有效 X.509 PEM: ${cert_path}" >&2
+    return 1
+  fi
+  if ! openssl x509 -in "$cert_path" -noout -checkend 0 >/dev/null 2>&1; then
+    echo "证书已过期: ${cert_path}" >&2
+    return 1
+  fi
+  local starts start_epoch host_check
+  starts=$(openssl x509 -in "$cert_path" -noout -startdate) || return 1
+  start_epoch=$(LC_ALL=C date -u -d "${starts#notBefore=}" +%s) || return 1
+  if ((start_epoch > $(date +%s))); then
+    echo "证书尚未生效: ${cert_path}" >&2
+    return 1
+  fi
+  # openssl x509 can return success for a hostname mismatch.
+  host_check=$(LC_ALL=C openssl x509 -in "$cert_path" -noout -checkhost "$domain") || return 1
+  if [[ "$host_check" != "Hostname $domain does match certificate" ]]; then
+    echo "证书域名与目标域名 (${domain}) 不匹配: ${cert_path}" >&2
+    return 1
+  fi
+  if ! openssl pkey -in "$key_path" -passin pass: -noout >/dev/null 2>&1; then
+    echo "私钥无效或受密码保护: ${key_path}" >&2
+    return 1
+  fi
+
+  local cert_pub="" key_pub=""
+  cert_pub=$(openssl x509 -in "$cert_path" -noout -pubkey 2>/dev/null) || {
+    echo "无法从证书提取公钥: ${cert_path}" >&2
+    return 1
+  }
+  key_pub=$(openssl pkey -in "$key_path" -passin pass: -pubout 2>/dev/null) || {
+    echo "无法从私钥提取公钥: ${key_path}" >&2
+    return 1
+  }
+  if [[ -z "$cert_pub" || -z "$key_pub" || "$cert_pub" != "$key_pub" ]]; then
+    echo "证书与私钥公钥不匹配" >&2
+    return 1
+  fi
+  return 0
+}
+
+import_external_cert() (
+  local no_reload=0
+  if [[ ${1:-} == --no-reload ]]; then
+    no_reload=1
+    shift
+  fi
+  local domain=${1:?usage: cert.sh import-external [--no-reload] <domain> <cert_path> <key_path>}
+  local cert_path=${2:?missing cert_path}
+  local key_path=${3:?missing key_path}
+  validate_domain_arg "$domain"
+  if (( ! no_reload )) && [[ "$VSM_ROOT" == "/" ]]; then
+    exec "$VSM_BIN" config refresh-external "$domain" "$cert_path" "$key_path"
+  fi
+
+  local dest="${CERT_BASE}/.external/${domain}" stage
+  [[ -f "$cert_path" && -f "$key_path" ]] || { echo "外部证书或私钥不存在" >&2; return 1; }
+  if [[ "$VSM_ROOT" == "/" ]]; then
+    install -d -o root -g vsm-cert -m 0750 "${CERT_BASE}/.external" "$dest" || return $?
+  else
+    install -d -m 0700 "${CERT_BASE}/.external" "$dest" || return $?
+  fi
+  stage=$(mktemp -d "${dest}/.import.XXXXXX") || return $?
+  trap 'rm -rf -- "$stage"' EXIT
+  install -m 0600 -- "$cert_path" "$stage/fullchain.pem" || return $?
+  install -m 0600 -- "$key_path" "$stage/privkey.pem" || return $?
+  validate_cert_pair_files "$domain" "$stage/fullchain.pem" "$stage/privkey.pem" || return $?
+  if [[ "$VSM_ROOT" == "/" ]]; then
+    chown root:vsm-cert "$stage/"*.pem || return $?
+    chmod 0640 "$stage/"*.pem || return $?
+  fi
+  if cmp -s "$stage/fullchain.pem" "${dest}/fullchain.pem" &&
+      cmp -s "$stage/privkey.pem" "${dest}/privkey.pem"; then
+    return 0
+  fi
+  mv -fT -- "$stage/fullchain.pem" "${dest}/fullchain.pem" || return $?
+  mv -fT -- "$stage/privkey.pem" "${dest}/privkey.pem"
+)
+
 install_acme_cert() {
   local domain=${1:?missing domain}
   local dest="${CERT_BASE}/${domain}"
@@ -240,12 +334,35 @@ install_acme_cert() {
   local ecc_args=()
   [[ -n "$ecc_flag" ]] && ecc_args=("$ecc_flag")
 
+  local bak_dir="" had_bak=0
+  if [[ -s "${dest}/fullchain.pem" && -s "${dest}/privkey.pem" ]] \
+    && validate_cert_pair_files "$domain" "${dest}/fullchain.pem" "${dest}/privkey.pem" >/dev/null 2>&1; then
+    bak_dir=$( (umask 077; mktemp -d) )
+    cp -p "${dest}/fullchain.pem" "${bak_dir}/fullchain.pem"
+    cp -p "${dest}/privkey.pem" "${bak_dir}/privkey.pem"
+    had_bak=1
+  fi
+
+  local install_rc=0
   "$ACME_SH" --install-cert -d "$domain" "${ecc_args[@]}" \
     --fullchain-file "${dest}/fullchain.pem" \
     --key-file "${dest}/privkey.pem" \
-    --reloadcmd "/usr/local/lib/vps-sub-meter/cert.sh reload '${domain}'" >/dev/null
-  reconcile_acme_webroot "$domain" "webroot"
-  fix_perms_and_reload "$domain"
+    --reloadcmd "/usr/local/lib/vps-sub-meter/cert.sh reload '${domain}'" >/dev/null || install_rc=$?
+
+  if ((install_rc != 0)) || ! validate_cert_pair_files "$domain" "${dest}/fullchain.pem" "${dest}/privkey.pem"; then
+    if ((had_bak)); then
+      mv -f "${bak_dir}/fullchain.pem" "${dest}/fullchain.pem" 2>/dev/null || true
+      mv -f "${bak_dir}/privkey.pem" "${dest}/privkey.pem" 2>/dev/null || true
+      fix_perms_only "$domain"
+    fi
+    [[ -n "$bak_dir" ]] && rm -rf "$bak_dir"
+    ((install_rc != 0)) && return "$install_rc"
+    return 1
+  fi
+  [[ -n "$bak_dir" ]] && rm -rf "$bak_dir"
+
+  reconcile_acme_webroot "$domain" "webroot" || return $?
+  fix_perms_and_reload "$domain" || return $?
 }
 
 install_certbot_deploy_hook() {
@@ -271,18 +388,25 @@ sync_legacy_letsencrypt() {
   local domain=${1:?missing domain}
   local live="${LE_LIVE_BASE}/${domain}"
   local dest="${CERT_BASE}/${domain}"
-  [[ -r "${live}/fullchain.pem" && -r "${live}/privkey.pem" ]] || return 1
+  validate_cert_pair_files "$domain" "${live}/fullchain.pem" "${live}/privkey.pem" || return 1
   getent group vsm-cert >/dev/null 2>&1 || groupadd --system vsm-cert 2>/dev/null || true
   mkdir -p "$dest"
   chown root:vsm-cert "$dest" 2>/dev/null || true
   chmod 0750 "$dest"
 
-  install -m 0640 -o root -g vsm-cert -L "${live}/fullchain.pem" "${dest}/.fullchain.pem.tmp" 2>/dev/null \
-    || cat "${live}/fullchain.pem" > "${dest}/.fullchain.pem.tmp"
-  install -m 0640 -o root -g vsm-cert -L "${live}/privkey.pem" "${dest}/.privkey.pem.tmp" 2>/dev/null \
-    || cat "${live}/privkey.pem" > "${dest}/.privkey.pem.tmp"
-  mv -f "${dest}/.fullchain.pem.tmp" "${dest}/fullchain.pem"
-  mv -f "${dest}/.privkey.pem.tmp" "${dest}/privkey.pem"
+  local tmp_cert tmp_key
+  tmp_cert=$( (umask 077; mktemp "${dest}/.fullchain.pem.XXXXXX") )
+  tmp_key=$( (umask 077; mktemp "${dest}/.privkey.pem.XXXXXX") )
+  cat "${live}/fullchain.pem" >"$tmp_cert" || { rm -f "$tmp_cert" "$tmp_key"; return 1; }
+  cat "${live}/privkey.pem" >"$tmp_key" || { rm -f "$tmp_cert" "$tmp_key"; return 1; }
+  if ! validate_cert_pair_files "$domain" "$tmp_cert" "$tmp_key"; then
+    rm -f "$tmp_cert" "$tmp_key"
+    return 1
+  fi
+  chown root:vsm-cert "$tmp_cert" "$tmp_key" 2>/dev/null || true
+  chmod 0640 "$tmp_cert" "$tmp_key"
+  mv -f "$tmp_cert" "${dest}/fullchain.pem"
+  mv -f "$tmp_key" "${dest}/privkey.pem"
   install_certbot_deploy_hook "$domain"
   fix_perms_and_reload "$domain"
 }
@@ -489,8 +613,9 @@ renew_domain() {
           return 0
         fi
       fi
-      if ! install_acme_cert "$domain" >"$log_file" 2>&1; then
-        local install_rc=$?
+      local install_rc=0
+      install_acme_cert "$domain" >"$log_file" 2>&1 || install_rc=$?
+      if ((install_rc != 0)); then
         cat "$log_file"
         local err_msg
         err_msg=$(extract_renew_error "$log_file" "$install_rc")
@@ -529,8 +654,10 @@ renew_domain() {
         rm -f "$log_file"
         write_renew_status "$domain" "ok" "$source" "$provider" "证书有效且已同步，无需重载" "" || true
       else
-        if ! sync_legacy_letsencrypt "$domain"; then
-          local sync_rc=$?
+        local sync_rc=0
+        sync_legacy_letsencrypt "$domain" >"$log_file" 2>&1 || sync_rc=$?
+        if ((sync_rc != 0)); then
+          cat "$log_file"
           rm -f "$log_file"
           write_renew_status "$domain" "failed" "$source" "$provider" "" "Certbot 续期后同步证书失败" || true
           return "$sync_rc"
@@ -553,6 +680,17 @@ renew_domain() {
       write_renew_status "$domain" "ok" "$source" "acme" "已签发并安装 ACME 证书" "" || true
       ;;
   esac
+}
+
+read_configured_cert_mode() {
+  local mode=""
+  if [[ -x "$VSM_BIN" ]] && command -v jq >/dev/null 2>&1; then
+    mode=$("$VSM_BIN" --root "$VSM_ROOT" config show 2>/dev/null | jq -r '.server.cert_mode // "auto"' 2>/dev/null || true)
+  fi
+  if [[ -z "$mode" && -r "$CONFIG_FILE" ]]; then
+    mode=$(awk -F'"' '/^[[:space:]]*cert_mode[[:space:]]*=/{print $2; exit}' "$CONFIG_FILE" 2>/dev/null || true)
+  fi
+  printf '%s' "${mode:-auto}"
 }
 
 read_configured_domain() {
@@ -619,16 +757,22 @@ case "$CMD" in
   status)
     cert_root=/
     if [[ ${1:-} == --root ]]; then cert_root=${2:?missing root}; shift 2; fi
-    domain=${1:?usage: cert.sh status [--root dir] <domain>}
+    external=0
+    if [[ ${1:-} == --external ]]; then external=1; shift; fi
+    domain=${1:?usage: cert.sh status [--root dir] [--external] <domain>}
     validate_domain_arg "$domain"
     VSM_ROOT="$cert_root"
     _prefix="${VSM_ROOT%/}"
     CERT_BASE="${_prefix}/var/lib/vps-sub-meter/certificates"
     RENEW_STATUS_FILE="${_prefix}/var/lib/vps-sub-meter/cert-renew-status.json"
-    cert=${CERT_BASE}/$domain/fullchain.pem
+    if ((external)); then
+      cert=${CERT_BASE}/.external/$domain/fullchain.pem
+    else
+      cert=${CERT_BASE}/$domain/fullchain.pem
+    fi
     if [[ ! -s $cert ]]; then
       printf '未找到当前证书。\n'
-      print_auto_status "$domain"
+      if ((!external)); then print_auto_status "$domain"; fi
       exit 0
     fi
     openssl x509 -in "$cert" -noout -subject -issuer -startdate -enddate
@@ -639,7 +783,7 @@ case "$CMD" in
     else
       printf '状态：有效\n'
     fi
-    print_auto_status "$domain"
+    if ((!external)); then print_auto_status "$domain"; fi
     ;;
   issue)
     domain=${1:?usage: cert.sh issue <domain> [email]}
@@ -694,9 +838,24 @@ case "$CMD" in
     validate_domain_arg "$domain"
     renew_domain "$domain" "manual"
     ;;
+  validate-pair)
+    domain=${1:?usage: cert.sh validate-pair <domain> <cert_path> <key_path>}
+    cert_path=${2:?missing cert_path}
+    key_path=${3:?missing key_path}
+    validate_domain_arg "$domain"
+    validate_cert_pair_files "$domain" "$cert_path" "$key_path"
+    ;;
+  import-external)
+    import_external_cert "$@"
+    ;;
   auto-renew)
+    cert_mode=$(read_configured_cert_mode)
     domain=$(read_configured_domain)
-    if is_ip_host "$domain"; then
+    if [[ "$cert_mode" == "external" ]]; then
+      echo "当前为外部证书模式，跳过项目 ACME 自动续期。"
+      exit 0
+    fi
+    if [[ "$cert_mode" == "ip" ]] || is_ip_host "$domain"; then
       echo "当前为 IP 模式或未配置域名，跳过自动续期。"
       exit 0
     fi
@@ -708,6 +867,10 @@ case "$CMD" in
     print_auto_status "$domain"
     ;;
   auto-enable)
+    if [[ $(read_configured_cert_mode) == external ]]; then
+      echo "外部证书模式由证书所属方续期。" >&2
+      exit 2
+    fi
     command -v systemctl >/dev/null 2>&1 || { echo "系统不支持 systemctl" >&2; exit 2; }
     if [[ ! -f "${_prefix}/etc/systemd/system/${CERT_RENEW_TIMER}" ]]; then
       echo "未找到 ${CERT_RENEW_TIMER}，请先运行 vsm apply 部署服务单元" >&2
@@ -741,7 +904,7 @@ case "$CMD" in
     fi
     ;;
   *)
-    echo "用法: $0 {status|issue|reload|sync|renew|auto-renew|auto-status|auto-enable|auto-disable|self-signed} ..." >&2
+    echo "用法: $0 {status|issue|reload|sync|renew|validate-pair|import-external|auto-renew|auto-status|auto-enable|auto-disable|self-signed} ..." >&2
     exit 2
     ;;
 esac

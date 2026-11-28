@@ -7,17 +7,7 @@ const pages = [
   ["domain", "域名与 HTTPS"], ["argo", "Argo 隧道"], ["certificate", "证书管理"],
   ["maintenance", "系统维护"],
 ];
-const nodeTypes = [
-  ["vless_reality_pqc", "VLESS REALITY PQC", "TCP", "Xray"],
-  ["vless_xhttp_pqc", "VLESS XHTTP PQC", "TCP", "Xray"],
-  ["anytls_tcp", "AnyTLS", "TCP", "sing-box"],
-  ["hysteria2_hop", "Hysteria2", "UDP", "sing-box"],
-  ["tuic_bbr", "TUIC", "UDP", "sing-box"],
-];
-const subscriptionFormats = [
-  ["index", "订阅看板", false], ["clash", "Clash / Mihomo", true],
-  ["sing_box", "sing-box", true], ["shadowrocket", "Shadowrocket", true], ["uri", "URI", false],
-];
+let nodeTypes = [];
 const commonTimeZones = [
   ["Asia/Shanghai", "北京时间 · 上海"],
   ["America/Los_Angeles", "美西 · 洛杉矶"],
@@ -238,6 +228,8 @@ function isDraftModified(edit) {
 
 async function refresh() {
   model = await api("/api/state");
+  nodeTypes = model.nodes.map(({ id, label, transport, engine }) =>
+    [id, label, transport.toUpperCase(), engine === "xray" ? "Xray" : engine]);
   for (const [id, edit] of drafts) {
     if (!isDraftModified(edit)) drafts.delete(id);
   }
@@ -400,9 +392,9 @@ function overview() {
     return [label, element("code", {}, String(node.port)), protocol, engine,
       element("span", { class: `badge ${state === "已发布" ? "on" : state === "已停用" ? "" : "wait"}` }, state)];
   });
-  const xrayNeeded = config.nodes.vless_reality_pqc.enabled || config.nodes.vless_xhttp_pqc.enabled
+  const xrayNeeded = model.nodes.some(node => node.enabled && node.engine === "xray")
     || (config.argo.enabled && config.argo.ws_inbounds.some((ws) => ws.engine === "xray"));
-  const sbNeeded = config.nodes.anytls_tcp.enabled || config.nodes.hysteria2_hop.enabled || config.nodes.tuic_bbr.enabled
+  const sbNeeded = model.nodes.some(node => node.enabled && node.engine === "sing-box")
     || (config.argo.enabled && config.argo.ws_inbounds.some((ws) => ws.engine === "sing-box"));
   const servicesCard = model.services ? card("运行服务", element("div", { class: "service-grid" },
     ...[
@@ -410,10 +402,10 @@ function overview() {
       ["Xray 内核", model.services.xray, model.initialized && xrayNeeded],
       ["sing-box 内核", model.services.singbox, model.initialized && sbNeeded],
       ["Argo 连接器", model.services.argo, model.initialized && config.argo.enabled],
-      ["证书自动续期", model.services.cert_renew_timer, model.initialized && !isIp(config)],
+      ["证书自动续期", model.services.cert_renew_timer, model.initialized && certMode(config) === "acme"],
     ].map(([name, state, required]) => element("div", { class: "service-item" },
       element("span", {}, name), serviceBadge(state, required))))) : null;
-  const certAlert = model.initialized && !isIp(config) && model.cert_renewal?.status === "failed"
+  const certAlert = model.initialized && certMode(config) === "acme" && model.cert_renewal?.status === "failed"
     ? element("div", { class: "callout callout-row error" },
       element("span", {},
         `证书自动续期失败（${time(model.cert_renewal.attempted_at, config.traffic.display_tz)}，连续失败 ${model.cert_renewal.consecutive_failures ?? 1} 次）：${model.cert_renewal.error || "未知错误"}`),
@@ -435,11 +427,24 @@ function overview() {
 }
 
 function isIp(config) {
+  const certModeValue = config.server?.cert_mode || "auto";
+  if (certModeValue === "ip") return true;
+  if (certModeValue === "acme" || certModeValue === "external") return false;
   const value = config.domain.trim();
   return !value || value.includes(":") || /^(\d{1,3}\.){3}\d{1,3}$/.test(value);
 }
 
-function modeLabel(config) { return isIp(config) ? "HTTP（IP 模式）" : "HTTPS"; }
+function certMode(config) {
+  if (isIp(config)) return "ip";
+  return (config.server?.cert_mode || "auto") === "external" ? "external" : "acme";
+}
+
+function modeLabel(config) {
+  const m = certMode(config);
+  if (m === "ip") return "HTTP（IP 模式）";
+  if (m === "external") return "HTTPS（外部证书）";
+  return "HTTPS";
+}
 
 function draft(id) {
   if (!drafts.has(id)) {
@@ -477,7 +482,7 @@ function validateTrafficNumbers(trafficCfg) {
 }
 
 function validateConfigNumbers(cfg) {
-  requireFinite(cfg.server.acme_port, "ACME 端口", { integer: true, min: 1, max: 65535 });
+  requireFinite(cfg.server.acme_port, "ACME 端口", { integer: true, min: certMode(cfg) === "acme" ? 1 : 0, max: 65535 });
   requireFinite(cfg.server.https_port, "HTTPS 端口", { integer: true, min: 1, max: 65535 });
   requireFinite(cfg.server.loopback_https_port, "HTTPS 回环端口", { integer: true, min: 1, max: 65535 });
   requireFinite(cfg.server.http_fallback_port, "HTTP 回退端口", { integer: true, min: 1, max: 65535 });
@@ -536,10 +541,13 @@ async function previewConfig(id, change, { config: overrideConfig, email = "", t
     traffic: "流量账期", nodes: "节点设置", argo: "Argo 设置",
   };
   const ports = nodeTypes.map(([id, label]) => [label, config.nodes[id].enabled ? config.nodes[id].port : "停用"]);
+  const occupied = prepared.plan?.listeners.filter(listener => listener.probe_status === "occupied_external") ?? [];
   if (!await dialog(title, stack(
     change === "save" ? callout("仅写入主配置。应用后才会重新生成订阅并更新内核。")
       : isIp(config) ? callout("当前订阅使用明文 HTTP。请通过可信渠道导入订阅。") : null,
     facts(details), facts(ports),
+    ...occupied.map(({ bind, port, transport, purpose }) =>
+      callout(`端口已占用 ${bind}:${port}/${transport}（${purpose}）`, true)),
     changes.length ? element("p", {}, `修改项 · ${changes.map((name) => sections[name] ?? name).join("、")}`) : null,
   ), { confirm: title })) return;
   await runJob(title, {
@@ -555,17 +563,39 @@ function configActions(id, buttons) {
 function deployment() {
   const edit = draft("deployment");
   const cfg = edit.config;
-  const [emailField, email] = secret("证书账户邮箱（可选）", "email");
+  cfg.server.cert_mode ||= "auto";
+  const [emailField, email] = secret("证书账户邮箱（仅 ACME，可选）", "email");
   email.value = edit.email;
   email.addEventListener("input", () => { edit.email = email.value; });
+  const extCert = field("外部证书文件路径（external 模式）", cfg.server, "external_cert_path",
+    { optional: true, placeholder: "/etc/letsencrypt/live/example.com/fullchain.pem" });
+  const extKey = field("外部私钥文件路径（external 模式）", cfg.server, "external_key_path",
+    { optional: true, placeholder: "/etc/letsencrypt/live/example.com/privkey.pem" });
+  const certModeField = field("证书模式", cfg.server, "cert_mode", {
+    values: [
+      ["auto", "自动（有域名走 ACME，无域名走 IP HTTP）"],
+      ["acme", "项目托管 ACME 证书"],
+      ["external", "外部证书（共用 80/443 网站推荐）"],
+      ["ip", "IP 模式自签 + HTTP"],
+    ],
+  });
+  const syncExternalFields = () => {
+    const ext = cfg.server.cert_mode === "external";
+    extCert.hidden = !ext;
+    extKey.hidden = !ext;
+    emailField.hidden = cfg.server.cert_mode === "external" || cfg.server.cert_mode === "ip";
+  };
+  syncExternalFields();
+  certModeField.addEventListener("input", syncExternalFields);
   const inputArea = grid(
     field("订阅名称", cfg, "profile_name"),
     field("网卡", cfg, "interface", { placeholder: "例如 eth0" }),
     field("订阅域名（IP 模式留空）", cfg, "domain", { placeholder: "sub.example.com" }),
     field("公网 IP", cfg, "public_ip", { placeholder: "IPv4 或 IPv6" }),
     field("客户端测速地址", cfg, "latency_probe_url", { wide: true }),
+    certModeField,
     field("节点端口方案", edit, "ports", { values: [["keep", "保留配置中的端口"], ["random", "随机分配"], ["defaults", "使用模板端口"]] }),
-    emailField, check("客户端仅使用 IPv4", cfg, "ipv4_only"));
+    emailField, extCert, extKey, check("客户端仅使用 IPv4", cfg, "ipv4_only"));
   const advanced = element("textarea", { class: "json-editor", "aria-label": "完整配置 JSON", spellcheck: "false" });
   const advancedArea = element("details", {}, element("summary", {}, "完整配置 JSON"), advanced,
     actions(button("读取表单到 JSON", () => { advanced.value = JSON.stringify(cfg, null, 2); }),
@@ -692,7 +722,7 @@ function traffic() {
     element("button", { type: "submit", class: "primary", disabled: !hasConfig }, "保存已用流量"),
     button("清零本期用量", () => saveTrafficUsage({ upload_gib: 0, download_gib: 0 }, current), { disabled: !hasConfig }),
   ));
-  return element("div", {}, heading("流量账期", "设置月额度、账期与时区，或校准本期账本。"),
+  return element("div", {}, heading("流量账期", "统计所选网卡的全部流量，包括同机其他业务。"),
     stack(staleDraftBanner("traffic"),
       card("账期设置", grid(
         number("月额度（GiB，0 表示不限）", config, "monthly_gb", { step: "any" }),
@@ -755,10 +785,8 @@ function subscriptions() {
       if (seq !== loadSeq) return;
       output.replaceChildren();
       if (!data.https) output.append(callout("直连链接使用明文 HTTP。请通过可信渠道导入。"));
-      const directHasSingbox = Boolean(data.links.direct.sing_box);
-      const argoHasSingbox = Boolean(data.links.argo?.sing_box);
-      output.append(subscriptionGroup("直连订阅", data.links.direct, data.qr.direct, directHasSingbox));
-      if (data.links.argo) output.append(subscriptionGroup("Argo 订阅", data.links.argo, data.qr.argo, argoHasSingbox));
+      output.append(subscriptionGroup("直连订阅", data.formats, data.links.direct, data.qr.direct));
+      if (data.links.argo) output.append(subscriptionGroup("Argo 订阅", data.formats, data.links.argo, data.qr.argo));
       if (busy) syncBusyUi();
     } catch (error) {
       if (seq !== loadSeq) return;
@@ -788,9 +816,9 @@ function subscriptions() {
     stack(card("选择设备", grid(element("label", {}, "设备凭据", selector)), actions(load)), output));
 }
 
-function subscriptionGroup(title, links, codes, hasSingbox = true) {
-  const rows = subscriptionFormats.filter(([id]) => id !== "sing_box" || hasSingbox);
-  return card(title, ...rows.map(([id, label, qr]) => {
+function subscriptionGroup(title, formats, links, codes) {
+  const rows = formats.filter(([id]) => links[id]);
+  return card(title, ...rows.map(([id, label]) => {
     const input = element("input", {
       readonly: true, value: links[id], class: "mono", "aria-label": `${label} 链接`,
       onclick: () => input.select(),
@@ -798,7 +826,7 @@ function subscriptionGroup(title, links, codes, hasSingbox = true) {
     const qrTitle = id === "shadowrocket" ? "Shadowrocket 扫码订阅二维码" : `${label} 订阅二维码`;
     return element("div", { class: "link-row" }, element("span", {}, label), input,
       button("复制", () => copyToClipboard(links[id], input)),
-      qr ? button("二维码", async () => {
+      codes[id] ? button("二维码", async () => {
         const url = URL.createObjectURL(new Blob([codes[id]], { type: "image/svg+xml" }));
         try {
           await dialog(qrTitle, element("img", { src: url, alt: qrTitle }), { onlyClose: true });
@@ -860,23 +888,57 @@ function tokens() {
 function domain() {
   const edit = draft("domain");
   const cfg = edit.config;
-  const [emailField, email] = secret("证书账户邮箱（可选）", "email");
+  if (!cfg.server.cert_mode || cfg.server.cert_mode === "ip") cfg.server.cert_mode = "auto";
+  const [emailField, email] = secret("证书账户邮箱（ACME 可选）", "email");
   email.value = edit.email;
   email.addEventListener("input", () => { edit.email = email.value; });
-  return element("div", {}, heading("域名与 HTTPS", "绑定或更换订阅域名，签发或同步 TLS 证书。"),
+  const extCert = field("外部证书路径", cfg.server, "external_cert_path",
+    { optional: true, placeholder: "/etc/ssl/sub.example.com/fullchain.pem" });
+  const extKey = field("外部私钥路径", cfg.server, "external_key_path",
+    { optional: true, placeholder: "/etc/ssl/sub.example.com/privkey.pem" });
+  const realityPort = port("REALITY 监听端口", cfg.nodes.vless_reality_pqc, "port");
+  const modePicker = field("证书来源", cfg.server, "cert_mode", {
+    values: [
+      ["auto", "自动（域名走 ACME）"],
+      ["acme", "项目托管 ACME（占用 ACME 端口）"],
+      ["external", "外部证书（不占用 80 / 不启续期 timer）"],
+    ],
+  });
+  const toggleMode = () => {
+    const isExt = cfg.server.cert_mode === "external";
+    extCert.hidden = !isExt;
+    extKey.hidden = !isExt;
+    realityPort.hidden = !isExt || !cfg.nodes.vless_reality_pqc.enabled;
+    emailField.hidden = isExt;
+  };
+  toggleMode();
+  modePicker.addEventListener("input", toggleMode);
+  const currentAcme = model.initialized && certMode(model.config) === "acme";
+  const currentExt = model.initialized && certMode(model.config) === "external";
+  return element("div", {}, heading("域名与 HTTPS", "绑定或更换订阅域名，选择 ACME 托管或共用主机外部证书。"),
     stack(staleDraftBanner("domain"),
       card("域名绑定", facts([["当前协议", model.initialized ? modeLabel(model.config) : null],
-        ["当前域名", model.initialized ? model.config.domain : null]]),
-      grid(field("已解析到 VPS 的域名", cfg, "domain", { placeholder: "sub.example.com" }), emailField),
+        ["当前域名", model.initialized ? model.config.domain : null],
+        ["HTTPS 端口", model.initialized ? String(model.config.server.https_port) : null]]),
+      grid(field("已解析到 VPS 的域名", cfg, "domain", { placeholder: "sub.example.com" }),
+        port("HTTPS 端口", cfg.server, "https_port"),
+        modePicker, emailField, extCert, extKey, realityPort),
       configActions("domain", [button("预览并启用 HTTPS", () => {
-        if (isIp(cfg)) throw new Error("请输入有效域名。IP 模式可以在「部署配置」中设置。");
+        if (!cfg.domain.trim() || cfg.domain.trim().includes(":") || /^(\d{1,3}\.){3}\d{1,3}$/.test(cfg.domain.trim())) {
+          throw new Error("请输入有效域名。IP 模式可以在「部署配置」中设置。");
+        }
         return previewConfig("domain", "bind-domain", { email: email.value });
       }, { primary: true })])),
-      card("当前证书", row("同步或续期", "按当前域名同步证书，或通过现有 ACME 流程续期。",
-        button("同步证书", () => runJob("同步证书", { action: "certificate-sync" }),
-          { disabled: !model.live || !model.initialized || isIp(model.config) }),
-        button("续期证书", () => runJob("续期证书", { action: "certificate-renew" }),
-          { disabled: !model.live || !model.initialized || isIp(model.config) })))));
+      card("当前证书",
+        currentExt
+          ? row("导入外部证书", "校验域名、有效期和公钥匹配后，更新受控证书副本并重载服务。",
+            button("导入/刷新外部证书", () => runJob("导入外部证书", { action: "certificate-import-external" }),
+              { disabled: !model.live || !model.initialized }))
+          : row("同步或续期", "按当前域名同步证书，或通过现有 ACME 流程续期。",
+            button("同步证书", () => runJob("同步证书", { action: "certificate-sync" }),
+              { disabled: !model.live || !currentAcme }),
+            button("续期证书", () => runJob("续期证书", { action: "certificate-renew" }),
+              { disabled: !model.live || !currentAcme })))));
 }
 
 function nextArgoInboundDefaults(cfg) {
@@ -1005,7 +1067,8 @@ function certificate() {
     status.textContent = result.message;
   };
   if (model.initialized) void load().catch((error) => { status.textContent = error.message; });
-  const autoRenewCard = model.initialized && !isIp(model.config)
+  const currentCertMode = model.initialized ? certMode(model.config) : "ip";
+  const autoRenewCard = model.initialized && currentCertMode === "acme"
     ? (() => {
       const timerActive = model.services?.cert_renew_timer === "active";
       const rec = model.cert_renewal;
@@ -1028,15 +1091,30 @@ function certificate() {
         ));
     })()
     : null;
-  const controls = isIp(model.config)
+  const extPaths = {
+    cert_path: model.config.server.external_cert_path || "",
+    key_path: model.config.server.external_key_path || "",
+  };
+  const controls = currentCertMode === "ip"
     ? row("IP 模式自签证书", "补齐自签证书，重新生成订阅并重载内核证书。",
       button("检查并补齐", () => confirmJob("补齐自签证书", "将应用配置并让内核重新加载证书。",
         { action: "certificate-self-signed" }), { disabled: !canChange }))
-    : stack(grid(emailField),
-      actions(button("申请或复用证书", () => runJob("申请或复用证书", { action: "certificate-issue", email: email.value }),
-        { primary: true, disabled: !canChange }),
-      button("续期当前证书", () => runJob("续期证书", { action: "certificate-renew" }), { disabled: !canChange }),
-      button("同步已有证书", () => runJob("同步证书", { action: "certificate-sync" }), { disabled: !canChange })));
+    : currentCertMode === "external"
+      ? stack(
+        callout("当前为外部证书模式：证书由宿主其他组件（如 Nginx/Caddy/Certbot）续期，本项目已关闭 ACME 端口与自动续期 timer。"),
+        grid(field("外部证书路径", extPaths, "cert_path", { placeholder: "/etc/ssl/example.com/fullchain.pem" }),
+          field("外部私钥路径", extPaths, "key_path", { placeholder: "/etc/ssl/example.com/privkey.pem" })),
+        actions(button("校验并导入外部证书", () => runJob("导入外部证书", {
+          action: "certificate-import-external",
+          cert_path: extPaths.cert_path || null,
+          key_path: extPaths.key_path || null,
+        }), { primary: true, disabled: !canChange })),
+      )
+      : stack(grid(emailField),
+        actions(button("申请或复用证书", () => runJob("申请或复用证书", { action: "certificate-issue", email: email.value }),
+          { primary: true, disabled: !canChange }),
+        button("续期当前证书", () => runJob("续期证书", { action: "certificate-renew" }), { disabled: !canChange }),
+        button("同步已有证书", () => runJob("同步证书", { action: "certificate-sync" }), { disabled: !canChange })));
   return element("div", {}, heading("证书管理", "查看证书状态，续期、同步或补齐当前部署的 TLS 证书。",
     button("刷新状态", load, { disabled: !model.initialized })),
     stack(card("当前证书", status), autoRenewCard, card("证书操作", controls)));

@@ -57,6 +57,15 @@ pub enum EngineKind {
     SingBox,
 }
 
+impl EngineKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Xray => "xray",
+            Self::SingBox => "sing-box",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WsProtocol {
@@ -78,6 +87,23 @@ pub struct Config {
     pub argo: ArgoConfig,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CertMode {
+    #[default]
+    Auto,
+    Acme,
+    External,
+    Ip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectiveCertMode {
+    Ip,
+    Acme,
+    External,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerConfig {
     pub acme_port: u16,
@@ -85,6 +111,12 @@ pub struct ServerConfig {
     pub loopback_https_port: u16,
     pub extra_https_port: Option<u16>,
     pub http_fallback_port: u16,
+    #[serde(default)]
+    pub cert_mode: CertMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_cert_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_key_path: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -94,6 +126,61 @@ pub struct TrafficConfig {
     pub reset_time: String,
     pub reset_tz: String,
     pub display_tz: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+#[value(rename_all = "snake_case")]
+pub enum NodeId {
+    VlessRealityPqc,
+    VlessXhttpPqc,
+    AnytlsTcp,
+    Hysteria2Hop,
+    TuicBbr,
+}
+
+impl NodeId {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::VlessRealityPqc => "vless_reality_pqc",
+            Self::VlessXhttpPqc => "vless_xhttp_pqc",
+            Self::AnytlsTcp => "anytls_tcp",
+            Self::Hysteria2Hop => "hysteria2_hop",
+            Self::TuicBbr => "tuic_bbr",
+        }
+    }
+
+    pub fn enabled_mut(self, config: &mut Config) -> &mut bool {
+        match self {
+            Self::VlessRealityPqc => &mut config.nodes.vless_reality_pqc.enabled,
+            Self::VlessXhttpPqc => &mut config.nodes.vless_xhttp_pqc.enabled,
+            Self::AnytlsTcp => &mut config.nodes.anytls_tcp.enabled,
+            Self::Hysteria2Hop => &mut config.nodes.hysteria2_hop.enabled,
+            Self::TuicBbr => &mut config.nodes.tuic_bbr.enabled,
+        }
+    }
+
+    pub fn port_mut(self, config: &mut Config) -> &mut u16 {
+        match self {
+            Self::VlessRealityPqc => &mut config.nodes.vless_reality_pqc.port,
+            Self::VlessXhttpPqc => &mut config.nodes.vless_xhttp_pqc.port,
+            Self::AnytlsTcp => &mut config.nodes.anytls_tcp.port,
+            Self::Hysteria2Hop => &mut config.nodes.hysteria2_hop.port,
+            Self::TuicBbr => &mut config.nodes.tuic_bbr.port,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NodeView<'a> {
+    pub id: NodeId,
+    pub label: &'static str,
+    pub name: &'a str,
+    pub engine: EngineKind,
+    pub transport: Transport,
+    pub enabled: bool,
+    pub port: u16,
+    pub sing_box_compatible: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,8 +306,48 @@ impl Config {
         Ok(())
     }
 
+    fn domain_is_present(&self) -> bool {
+        let trimmed = self.domain.trim();
+        !trimmed.is_empty() && trimmed.parse::<IpAddr>().is_err()
+    }
+
+    pub fn effective_cert_mode(&self) -> EffectiveCertMode {
+        match self.server.cert_mode {
+            CertMode::Ip => EffectiveCertMode::Ip,
+            CertMode::External => EffectiveCertMode::External,
+            CertMode::Acme => EffectiveCertMode::Acme,
+            CertMode::Auto => {
+                if self.domain_is_present() {
+                    EffectiveCertMode::Acme
+                } else {
+                    EffectiveCertMode::Ip
+                }
+            }
+        }
+    }
+
     pub fn is_ip_mode(&self) -> bool {
-        self.domain.trim().is_empty() || self.domain.trim().parse::<IpAddr>().is_ok()
+        self.effective_cert_mode() == EffectiveCertMode::Ip
+    }
+
+    /// Whether a TLS domain is active (ACME-managed or externally supplied cert).
+    pub fn has_tls_domain(&self) -> bool {
+        !self.is_ip_mode()
+    }
+
+    /// Whether this instance manages ACME HTTP-01 challenges and automatic renewal.
+    pub fn manages_acme(&self) -> bool {
+        self.effective_cert_mode() == EffectiveCertMode::Acme
+    }
+
+    pub fn is_external_cert(&self) -> bool {
+        self.effective_cert_mode() == EffectiveCertMode::External
+    }
+
+    pub fn external_cert_sources(&self) -> Option<(&str, &str)> {
+        let cert = self.server.external_cert_path.as_deref()?.trim();
+        let key = self.server.external_key_path.as_deref()?.trim();
+        (!cert.is_empty() && !key.is_empty()).then_some((cert, key))
     }
 
     /// Primary connect host for TLS domain nodes.
@@ -248,27 +375,90 @@ impl Config {
             && self.nodes.vless_reality_pqc.port == self.server.https_port
     }
 
+    pub fn node_views(&self) -> [NodeView<'_>; 5] {
+        use EngineKind::{SingBox, Xray};
+        use NodeId::*;
+        use Transport::{Tcp, Udp};
+        let nodes = &self.nodes;
+        let xray = &nodes.vless_reality_pqc;
+        let xhttp = &nodes.vless_xhttp_pqc;
+        let anytls = &nodes.anytls_tcp;
+        let hy2 = &nodes.hysteria2_hop;
+        let tuic = &nodes.tuic_bbr;
+        [
+            (
+                VlessRealityPqc,
+                "VLESS REALITY PQC",
+                &xray.name,
+                Xray,
+                Tcp,
+                xray.enabled,
+                xray.port,
+            ),
+            (
+                VlessXhttpPqc,
+                "VLESS XHTTP PQC",
+                &xhttp.name,
+                Xray,
+                Tcp,
+                xhttp.enabled,
+                xhttp.port,
+            ),
+            (
+                AnytlsTcp,
+                "AnyTLS",
+                &anytls.name,
+                SingBox,
+                Tcp,
+                anytls.enabled,
+                anytls.port,
+            ),
+            (
+                Hysteria2Hop,
+                "Hysteria2",
+                &hy2.name,
+                SingBox,
+                Udp,
+                hy2.enabled,
+                hy2.port,
+            ),
+            (
+                TuicBbr,
+                "TUIC",
+                &tuic.name,
+                SingBox,
+                Udp,
+                tuic.enabled,
+                tuic.port,
+            ),
+        ]
+        .map(
+            |(id, label, name, engine, transport, enabled, port)| NodeView {
+                id,
+                label,
+                name,
+                engine,
+                transport,
+                enabled,
+                port,
+                sing_box_compatible: engine == SingBox,
+            },
+        )
+    }
+
     pub fn any_xray_enabled(&self) -> bool {
-        self.nodes.vless_reality_pqc.enabled
-            || self.nodes.vless_xhttp_pqc.enabled
-            || (self.argo.enabled
-                && self
-                    .argo
-                    .ws_inbounds
-                    .iter()
-                    .any(|w| w.engine == EngineKind::Xray))
+        self.requires_core(EngineKind::Xray)
     }
 
     pub fn any_singbox_enabled(&self) -> bool {
-        self.nodes.anytls_tcp.enabled
-            || self.nodes.hysteria2_hop.enabled
-            || self.nodes.tuic_bbr.enabled
-            || (self.argo.enabled
-                && self
-                    .argo
-                    .ws_inbounds
-                    .iter()
-                    .any(|w| w.engine == EngineKind::SingBox))
+        self.requires_core(EngineKind::SingBox)
+    }
+
+    fn requires_core(&self, engine: EngineKind) -> bool {
+        self.node_views()
+            .iter()
+            .any(|node| node.enabled && node.engine == engine)
+            || (self.argo.enabled && self.argo.ws_inbounds.iter().any(|ws| ws.engine == engine))
     }
 
     pub fn parse_hop_range(&self) -> Result<Option<(u16, u16)>, ConfigError> {
@@ -370,15 +560,17 @@ impl Config {
                 sni_shared: false,
             });
         } else {
-            out.push(ListenerSpec {
-                transport: Transport::Tcp,
-                bind: "0.0.0.0".into(),
-                port: self.server.acme_port,
-                end_port: None,
-                purpose: "acme-http01".into(),
-                owner: "vsm-serve".into(),
-                sni_shared: false,
-            });
+            if self.manages_acme() {
+                out.push(ListenerSpec {
+                    transport: Transport::Tcp,
+                    bind: "0.0.0.0".into(),
+                    port: self.server.acme_port,
+                    end_port: None,
+                    purpose: "acme-http01".into(),
+                    owner: "vsm-serve".into(),
+                    sni_shared: false,
+                });
+            }
             if self.xray_fronts_443() {
                 out.push(ListenerSpec {
                     transport: Transport::Tcp,
@@ -421,62 +613,32 @@ impl Config {
                 sni_shared: false,
             });
         }
-        if self.nodes.vless_reality_pqc.enabled {
-            if self.xray_fronts_443() {
-                out.push(ListenerSpec {
-                    transport: Transport::Tcp,
-                    bind: "127.0.0.1".into(),
-                    port: self.nodes.vless_reality_pqc.loopback_port,
-                    end_port: None,
-                    purpose: "vless-reality-pqc-loopback".into(),
-                    owner: "xray".into(),
-                    sni_shared: false,
-                });
-            } else {
-                out.push(ListenerSpec {
-                    transport: Transport::Tcp,
-                    bind: "0.0.0.0".into(),
-                    port: self.nodes.vless_reality_pqc.port,
-                    end_port: None,
-                    purpose: "vless-reality-pqc".into(),
-                    owner: "xray".into(),
-                    sni_shared: false,
-                });
-            }
-        }
-        if self.nodes.vless_xhttp_pqc.enabled {
+        for node in self.node_views().into_iter().filter(|node| node.enabled) {
+            let shared = node.id == NodeId::VlessRealityPqc && self.xray_fronts_443();
             out.push(ListenerSpec {
-                transport: Transport::Tcp,
-                bind: "0.0.0.0".into(),
-                port: self.nodes.vless_xhttp_pqc.port,
+                transport: node.transport,
+                bind: if shared { "127.0.0.1" } else { "0.0.0.0" }.into(),
+                port: if shared {
+                    self.nodes.vless_reality_pqc.loopback_port
+                } else {
+                    node.port
+                },
                 end_port: None,
-                purpose: "vless-xhttp-pqc".into(),
-                owner: "xray".into(),
+                purpose: match node.id {
+                    NodeId::VlessRealityPqc if shared => "vless-reality-pqc-loopback",
+                    NodeId::VlessRealityPqc => "vless-reality-pqc",
+                    NodeId::VlessXhttpPqc => "vless-xhttp-pqc",
+                    NodeId::AnytlsTcp => "anytls-tcp",
+                    NodeId::Hysteria2Hop => "hysteria2-hop",
+                    NodeId::TuicBbr => "tuic-bbr",
+                }
+                .into(),
+                owner: node.engine.as_str().into(),
                 sni_shared: false,
             });
-        }
-        if self.nodes.anytls_tcp.enabled {
-            out.push(ListenerSpec {
-                transport: Transport::Tcp,
-                bind: "0.0.0.0".into(),
-                port: self.nodes.anytls_tcp.port,
-                end_port: None,
-                purpose: "anytls-tcp".into(),
-                owner: "sing-box".into(),
-                sni_shared: false,
-            });
-        }
-        if self.nodes.hysteria2_hop.enabled {
-            out.push(ListenerSpec {
-                transport: Transport::Udp,
-                bind: "0.0.0.0".into(),
-                port: self.nodes.hysteria2_hop.port,
-                end_port: None,
-                purpose: "hysteria2-hop".into(),
-                owner: "sing-box".into(),
-                sni_shared: false,
-            });
-            if let Some((start, end)) = self.parse_hop_range()? {
+            if node.id == NodeId::Hysteria2Hop
+                && let Some((start, end)) = self.parse_hop_range()?
+            {
                 out.push(ListenerSpec {
                     transport: Transport::Udp,
                     bind: "0.0.0.0".into(),
@@ -487,17 +649,6 @@ impl Config {
                     sni_shared: false,
                 });
             }
-        }
-        if self.nodes.tuic_bbr.enabled {
-            out.push(ListenerSpec {
-                transport: Transport::Udp,
-                bind: "0.0.0.0".into(),
-                port: self.nodes.tuic_bbr.port,
-                end_port: None,
-                purpose: "tuic-bbr".into(),
-                owner: "sing-box".into(),
-                sni_shared: false,
-            });
         }
         if self.argo.enabled {
             out.push(ListenerSpec {
@@ -516,11 +667,7 @@ impl Config {
                     port: ws.port,
                     end_port: None,
                     purpose: format!("argo-ws-{}", ws.id),
-                    owner: match ws.engine {
-                        EngineKind::Xray => "xray",
-                        EngineKind::SingBox => "sing-box",
-                    }
-                    .into(),
+                    owner: ws.engine.as_str().into(),
                     sni_shared: false,
                 });
             }
@@ -534,6 +681,16 @@ impl Config {
         }
         if !self.domain.trim().is_empty() && !is_valid_host(self.domain.trim()) {
             return Err(ConfigError::Invalid("domain 格式无效".into()));
+        }
+        if matches!(self.server.cert_mode, CertMode::Acme | CertMode::External)
+            && !self.domain_is_present()
+        {
+            return Err(ConfigError::Invalid(
+                "acme / external 证书模式必须提供有效域名".into(),
+            ));
+        }
+        if self.server.cert_mode == CertMode::Ip && self.domain_is_present() {
+            return Err(ConfigError::Invalid("ip 证书模式不应同时设置域名".into()));
         }
         if self.public_ip.trim().parse::<IpAddr>().is_err() && self.is_ip_mode() {
             return Err(ConfigError::Invalid(
@@ -569,14 +726,41 @@ impl Config {
     }
 
     fn validate_server_fields(&self) -> Result<(), ConfigError> {
+        let cert_path = self
+            .server
+            .external_cert_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let key_path = self
+            .server
+            .external_key_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if cert_path.is_some() != key_path.is_some() {
+            return Err(ConfigError::Invalid(
+                "external_cert_path 与 external_key_path 须同时指定或同时留空".into(),
+            ));
+        }
+        for p in cert_path.into_iter().chain(key_path) {
+            if !p.starts_with('/') || p.chars().any(char::is_control) {
+                return Err(ConfigError::Invalid(format!(
+                    "外部证书路径必须为有效绝对路径: {p}"
+                )));
+            }
+        }
         if self.is_ip_mode() {
             check_node_port(self.server.http_fallback_port)?;
             return Ok(());
         }
-        if self.server.acme_port == 0 || self.server.https_port == 0 {
+        if self.manages_acme() && self.server.acme_port == 0 {
             return Err(ConfigError::Invalid(
-                "acme_port / https_port 不能为 0".into(),
+                "ACME 模式下 acme_port 不能为 0".into(),
             ));
+        }
+        if self.server.https_port == 0 {
+            return Err(ConfigError::Invalid("https_port 不能为 0".into()));
         }
         if self.xray_fronts_443() {
             check_high_port(self.server.loopback_https_port)?;
@@ -978,5 +1162,48 @@ mod tests {
         disabled_hy2.nodes.hysteria2_hop.hop_range = Some("30000-35000".into());
         disabled_hy2.nodes.tuic_bbr.port = 32001;
         assert!(disabled_hy2.validate().is_ok());
+    }
+
+    #[test]
+    fn external_cert_mode_disables_acme_listener_and_keeps_legacy_defaults() {
+        let mut legacy = crate::config::test_defaults();
+        legacy.domain = "sub.example.com".into();
+        legacy.public_ip = "203.0.113.10".into();
+        assert_eq!(legacy.effective_cert_mode(), EffectiveCertMode::Acme);
+        assert!(legacy.manages_acme());
+        assert!(legacy.has_tls_domain());
+
+        let mut ext = legacy.clone();
+        ext.server.cert_mode = CertMode::External;
+        ext.server.acme_port = 80;
+        ext.server.https_port = 8443;
+        ext.server.external_cert_path =
+            Some("/etc/letsencrypt/live/sub.example.com/fullchain.pem".into());
+        ext.server.external_key_path =
+            Some("/etc/letsencrypt/live/sub.example.com/privkey.pem".into());
+        assert!(!ext.manages_acme());
+        assert!(ext.is_external_cert());
+        assert!(ext.has_tls_domain());
+        ext.validate().unwrap();
+
+        let listeners = ext.enabled_listeners().unwrap();
+        assert!(listeners.iter().all(|l| l.purpose != "acme-http01"));
+        assert!(
+            listeners
+                .iter()
+                .any(|l| l.purpose == "https" && l.port == 8443)
+        );
+        assert_eq!(
+            ext.subscription_base_url("tok1"),
+            "https://sub.example.com:8443/sub/tok1"
+        );
+
+        let mut half = ext.clone();
+        half.server.external_key_path = None;
+        assert!(half.validate().is_err());
+
+        let mut bad_rel = ext.clone();
+        bad_rel.server.external_cert_path = Some("relative/fullchain.pem".into());
+        assert!(bad_rel.validate().is_err());
     }
 }

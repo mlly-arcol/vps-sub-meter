@@ -6,9 +6,10 @@ use std::path::Path;
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::json;
+use vps_sub_meter::render::ARTIFACT_FORMATS;
 use vps_sub_meter::{
     apply,
-    config::{Config, ConfigError, VAR_DIR, check_node_port, pct},
+    config::{Config, ConfigError, NodeId, VAR_DIR, check_node_port},
     plan, qr,
     secrets::{Secrets, SubscriptionToken, random_urlsafe},
     store,
@@ -22,13 +23,21 @@ pub fn status_json(
 ) -> Result<serde_json::Value, String> {
     let generation = store::current_generation(root).map_err(|e| e.to_string())?;
     let pending_changes = apply::has_pending_changes(root, cfg, generation.as_ref());
-    let cert_renewal = (!cfg.is_ip_mode())
+    let cert_renewal = cfg
+        .manages_acme()
         .then(|| store::read_cert_renew_status_for_domain(root, cfg.tls_sni()))
         .flatten();
+    let cert_mode = match cfg.effective_cert_mode() {
+        vps_sub_meter::config::EffectiveCertMode::Ip => "ip",
+        vps_sub_meter::config::EffectiveCertMode::Acme => "acme",
+        vps_sub_meter::config::EffectiveCertMode::External => "external",
+    };
     Ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "address": cfg.primary_host(),
-        "https_enabled": !cfg.is_ip_mode(),
+        "https_enabled": cfg.has_tls_domain(),
+        "cert_mode": cert_mode,
+        "https_port": cfg.server.https_port,
         "interface": snap.interface,
         "traffic": {
             "upload_bytes": snap.upload_bytes,
@@ -52,6 +61,11 @@ pub enum ConfigCmd {
         #[arg(long)]
         defaults: bool,
     },
+    /// 输出现有直连节点（JSON）
+    Nodes {
+        #[arg(long)]
+        defaults: bool,
+    },
     /// 生成并校验配置预览（JSON）
     Prepare(PrepareArgs),
     /// 从标准输入读取候选配置 JSON，并保存为 TOML
@@ -63,6 +77,14 @@ pub enum ConfigCmd {
     Apply {
         #[arg(long)]
         if_revision: Option<String>,
+    },
+    /// 校验并更新当前域名的外部证书
+    RefreshExternal {
+        domain: String,
+        #[arg(requires = "key")]
+        cert: Option<String>,
+        #[arg(requires = "cert")]
+        key: Option<String>,
     },
 }
 
@@ -82,16 +104,47 @@ pub struct PrepareArgs {
     ports: Option<Ports>,
     /// 覆盖单个节点端口，可重复指定，例如 anytls_tcp=24443
     #[arg(long = "port", value_parser = parse_node_port, value_name = "节点=端口")]
-    node_ports: Vec<(NodeName, u16)>,
+    node_ports: Vec<(NodeId, u16)>,
     /// 协议预设组合（full 双核五节点 / xray-only / singbox-only）
     #[arg(long, value_enum)]
     preset: Option<Preset>,
     /// 启用指定节点（可重复）
     #[arg(long = "enable-node", value_enum)]
-    enable_nodes: Vec<NodeName>,
+    enable_nodes: Vec<NodeId>,
     /// 停用指定节点（可重复）
     #[arg(long = "disable-node", value_enum)]
-    disable_nodes: Vec<NodeName>,
+    disable_nodes: Vec<NodeId>,
+    /// 证书模式（auto / acme / external / ip）
+    #[arg(long, value_enum)]
+    cert_mode: Option<CertModeArg>,
+    /// 订阅 HTTPS 监听端口
+    #[arg(long)]
+    https_port: Option<u16>,
+    /// 外部证书路径（fullchain PEM）
+    #[arg(long)]
+    external_cert: Option<String>,
+    /// 外部私钥路径（privkey PEM）
+    #[arg(long)]
+    external_key: Option<String>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CertModeArg {
+    Auto,
+    Acme,
+    External,
+    Ip,
+}
+
+impl From<CertModeArg> for vps_sub_meter::config::CertMode {
+    fn from(arg: CertModeArg) -> Self {
+        match arg {
+            CertModeArg::Auto => Self::Auto,
+            CertModeArg::Acme => Self::Acme,
+            CertModeArg::External => Self::External,
+            CertModeArg::Ip => Self::Ip,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -108,41 +161,9 @@ enum Ports {
     Random,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-#[value(rename_all = "snake_case")]
-enum NodeName {
-    VlessRealityPqc,
-    VlessXhttpPqc,
-    AnytlsTcp,
-    Hysteria2Hop,
-    TuicBbr,
-}
-
-impl NodeName {
-    fn enabled(self, config: &mut Config) -> &mut bool {
-        match self {
-            Self::VlessRealityPqc => &mut config.nodes.vless_reality_pqc.enabled,
-            Self::VlessXhttpPqc => &mut config.nodes.vless_xhttp_pqc.enabled,
-            Self::AnytlsTcp => &mut config.nodes.anytls_tcp.enabled,
-            Self::Hysteria2Hop => &mut config.nodes.hysteria2_hop.enabled,
-            Self::TuicBbr => &mut config.nodes.tuic_bbr.enabled,
-        }
-    }
-
-    fn port(self, config: &mut Config) -> &mut u16 {
-        match self {
-            Self::VlessRealityPqc => &mut config.nodes.vless_reality_pqc.port,
-            Self::VlessXhttpPqc => &mut config.nodes.vless_xhttp_pqc.port,
-            Self::AnytlsTcp => &mut config.nodes.anytls_tcp.port,
-            Self::Hysteria2Hop => &mut config.nodes.hysteria2_hop.port,
-            Self::TuicBbr => &mut config.nodes.tuic_bbr.port,
-        }
-    }
-}
-
-fn parse_node_port(value: &str) -> Result<(NodeName, u16), String> {
+fn parse_node_port(value: &str) -> Result<(NodeId, u16), String> {
     let (name, port) = value.split_once('=').ok_or("端口格式应为 节点=端口")?;
-    let name = NodeName::from_str(name, false)?;
+    let name = NodeId::from_str(name, false)?;
     let port = port.parse().map_err(|_| "端口必须是 1–65535 之间的整数")?;
     check_node_port(port).map_err(|e| e.to_string())?;
     Ok((name, port))
@@ -196,6 +217,15 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
             print_json(&config)
         }
+        ConfigCmd::Nodes { defaults } => {
+            let config = if defaults {
+                Config::load_defaults(root)
+            } else {
+                Config::load(root)
+            }
+            .map_err(|e| e.to_string())?;
+            print_json(&config.node_views())
+        }
         ConfigCmd::Prepare(args) => {
             let base_revision = store::config_revision(root).map_err(|e| e.to_string())?;
             let (mut config, fresh) = match Config::load(root) {
@@ -211,11 +241,25 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
             config.interface = args.interface.unwrap_or(config.interface);
             config.traffic.monthly_gb = args.monthly_gib.unwrap_or(config.traffic.monthly_gb);
             config.traffic.reset_day = args.reset_day.unwrap_or(config.traffic.reset_day);
+            if let Some(cert_mode) = args.cert_mode {
+                config.server.cert_mode = cert_mode.into();
+            }
+            if let Some(https_port) = args.https_port {
+                config.server.https_port = https_port;
+            }
+            if let Some(cert_path) = args.external_cert {
+                let trimmed = cert_path.trim().to_owned();
+                config.server.external_cert_path = (!trimmed.is_empty()).then_some(trimmed);
+            }
+            if let Some(key_path) = args.external_key {
+                let trimmed = key_path.trim().to_owned();
+                config.server.external_key_path = (!trimmed.is_empty()).then_some(trimmed);
+            }
             if let Some(preset) = args.preset {
                 match preset {
                     Preset::Full => {
-                        for &node in NodeName::value_variants() {
-                            *node.enabled(&mut config) = true;
+                        for &node in NodeId::value_variants() {
+                            *node.enabled_mut(&mut config) = true;
                         }
                     }
                     Preset::XrayOnly => {
@@ -235,10 +279,10 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
                 }
             }
             for node in args.enable_nodes {
-                *node.enabled(&mut config) = true;
+                *node.enabled_mut(&mut config) = true;
             }
             for node in args.disable_nodes {
-                *node.enabled(&mut config) = false;
+                *node.enabled_mut(&mut config) = false;
             }
             match args
                 .ports
@@ -252,7 +296,7 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
                 Ports::Random => randomize_node_ports(&mut config, root == Path::new("/"))?,
             }
             for (node, port) in args.node_ports {
-                *node.port(&mut config) = port;
+                *node.port_mut(&mut config) = port;
             }
             config.validate().map_err(|e| e.to_string())?;
             let deployment_plan =
@@ -262,6 +306,8 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
                 "ip"
             } else if config.xray_fronts_443() {
                 "https-shared"
+            } else if config.is_external_cert() {
+                "https-external"
             } else {
                 "https"
             };
@@ -293,6 +339,13 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
             println!("已应用并发布批次 {}", report.generation_id);
             Ok(())
         }
+        ConfigCmd::RefreshExternal { domain, cert, key } => {
+            let sources = cert.as_deref().zip(key.as_deref());
+            let report = apply::refresh_external_certificate(root, &domain, sources)
+                .map_err(|e| e.to_string())?;
+            println!("已更新外部证书并发布批次 {}", report.generation_id);
+            Ok(())
+        }
     }
 }
 
@@ -302,8 +355,8 @@ pub fn read_candidate_config() -> Result<Config, String> {
 
 pub fn set_default_node_ports(root: &Path, config: &mut Config) -> Result<(), String> {
     let mut defaults = Config::load_defaults(root).map_err(|e| e.to_string())?;
-    for &node in NodeName::value_variants() {
-        *node.port(config) = *node.port(&mut defaults);
+    for &node in NodeId::value_variants() {
+        *node.port_mut(config) = *node.port_mut(&mut defaults);
     }
     Ok(())
 }
@@ -313,11 +366,16 @@ pub fn randomize_node_ports(cfg: &mut Config, probe_local_ports: bool) -> Result
     const COUNT: u16 = 10_000;
 
     let mut reserved = BTreeSet::from([
-        cfg.server.acme_port,
         cfg.server.loopback_https_port,
         cfg.server.http_fallback_port,
         cfg.nodes.vless_reality_pqc.loopback_port,
     ]);
+    if cfg.manages_acme() {
+        reserved.insert(cfg.server.acme_port);
+    }
+    if cfg.has_tls_domain() && (cfg.is_external_cert() || cfg.server.https_port != 443) {
+        reserved.insert(cfg.server.https_port);
+    }
     reserved.extend(cfg.server.extra_https_port);
     if cfg.argo.enabled {
         reserved.insert(cfg.argo.loopback_sub_port);
@@ -355,8 +413,9 @@ pub fn randomize_node_ports(cfg: &mut Config, probe_local_ports: bool) -> Result
         Ok(selected)
     };
 
-    // VLESS + REALITY 优先使用 443（域名模式下与订阅 HTTPS 通过 SNI 复用）；若 443 不可用则回退随机端口
-    let can_use_443 = !reserved.contains(&443)
+    // VLESS + REALITY 优先使用 443（托管域名模式下与订阅 HTTPS 通过 SNI 复用）；外部证书共享主机或 443 不可用时回退随机端口
+    let can_use_443 = !cfg.is_external_cert()
+        && !reserved.contains(&443)
         && !hop_range.as_ref().is_some_and(|range| range.contains(&443))
         && (!probe_local_ports || TcpListener::bind((Ipv4Addr::UNSPECIFIED, 443)).is_ok());
     if can_use_443 {
@@ -368,13 +427,14 @@ pub fn randomize_node_ports(cfg: &mut Config, probe_local_ports: bool) -> Result
     }
     reserved.insert(cfg.server.https_port);
 
-    for (port, udp) in [
-        (&mut cfg.nodes.vless_xhttp_pqc.port, false),
-        (&mut cfg.nodes.anytls_tcp.port, false),
-        (&mut cfg.nodes.hysteria2_hop.port, true),
-        (&mut cfg.nodes.tuic_bbr.port, true),
-    ] {
-        *port = pick_random(&mut reserved, udp)?;
+    let candidates = cfg.node_views().map(|node| (node.id, node.transport));
+    for (id, transport) in candidates {
+        if id != NodeId::VlessRealityPqc {
+            *id.port_mut(cfg) = pick_random(
+                &mut reserved,
+                transport == vps_sub_meter::config::Transport::Udp,
+            )?;
+        }
     }
     Ok(())
 }
@@ -386,29 +446,21 @@ pub fn subscription_links_data(
     let config = Config::load(root).map_err(|e| e.to_string())?;
     let secrets = Secrets::load_or_default(root).map_err(|e| e.to_string())?;
     let generation = store::current_generation(root).ok().flatten();
-    let direct_has_singbox = generation.as_ref().map_or_else(
-        || {
-            config.nodes.anytls_tcp.enabled
-                || config.nodes.hysteria2_hop.enabled
-                || config.nodes.tuic_bbr.enabled
-        },
-        |meta| !meta.singbox_nodes.is_empty(),
-    );
-    let argo_has_singbox = generation.as_ref().map_or_else(
-        || config.argo.enabled && !config.argo.ws_inbounds.is_empty(),
-        |meta| meta.argo_files.iter().any(|f| f == "sing-box.json"),
-    );
     let token = match token_name {
         Some(name) => &secrets.tokens[token_index(&secrets.tokens, name)?].token,
         None => secrets.primary_token().ok_or("尚未生成订阅凭据")?,
     };
     let direct_base = config.subscription_base_url(token);
-    let argo = config
-        .argo
-        .enabled
-        .then(|| subscription_links(&config.argo_subscription_base_url(token), argo_has_singbox));
+    let argo = config.argo.enabled.then(|| {
+        subscription_links(
+            &config.argo_subscription_base_url(token),
+            &config,
+            generation.as_ref(),
+            true,
+        )
+    });
     Ok(json!({
-        "direct": subscription_links(&direct_base, direct_has_singbox),
+        "direct": subscription_links(&direct_base, &config, generation.as_ref(), false),
         "argo": argo,
     }))
 }
@@ -469,18 +521,6 @@ pub fn sub(root: &Path, args: SubArgs) -> Result<(), String> {
     let config = Config::load(root).map_err(|e| e.to_string())?;
     let secrets = Secrets::load_or_default(root).map_err(|e| e.to_string())?;
     let generation = store::current_generation(root).ok().flatten();
-    let direct_has_singbox = generation.as_ref().map_or_else(
-        || {
-            config.nodes.anytls_tcp.enabled
-                || config.nodes.hysteria2_hop.enabled
-                || config.nodes.tuic_bbr.enabled
-        },
-        |meta| !meta.singbox_nodes.is_empty(),
-    );
-    let argo_has_singbox = generation.as_ref().map_or_else(
-        || config.argo.enabled && !config.argo.ws_inbounds.is_empty(),
-        |meta| meta.argo_files.iter().any(|f| f == "sing-box.json"),
-    );
     let token = match args.token_name {
         Some(name) => &secrets.tokens[token_index(&secrets.tokens, &name)?].token,
         None => secrets.primary_token().ok_or("尚未生成订阅凭据")?,
@@ -488,25 +528,29 @@ pub fn sub(root: &Path, args: SubArgs) -> Result<(), String> {
     let direct_base = config.subscription_base_url(token);
     if args.json {
         let argo = config.argo.enabled.then(|| {
-            subscription_links(&config.argo_subscription_base_url(token), argo_has_singbox)
+            subscription_links(
+                &config.argo_subscription_base_url(token),
+                &config,
+                generation.as_ref(),
+                true,
+            )
         });
         return print_json(&json!({
-            "direct": subscription_links(&direct_base, direct_has_singbox),
+            "direct": subscription_links(&direct_base, &config, generation.as_ref(), false),
             "argo": argo,
         }));
     }
 
-    let (base, profile_name, has_singbox) = if args.argo {
+    let (base, profile_name) = if args.argo {
         if !config.argo.enabled {
             return Err("Argo 隧道订阅尚未启用".into());
         }
         (
             config.argo_subscription_base_url(token),
             &config.argo.profile_name,
-            argo_has_singbox,
         )
     } else {
-        (direct_base, &config.profile_name, direct_has_singbox)
+        (direct_base, &config.profile_name)
     };
     if !args.argo && config.is_ip_mode() {
         eprintln!(
@@ -514,44 +558,58 @@ pub fn sub(root: &Path, args: SubArgs) -> Result<(), String> {
         );
     }
     println!("看板:         {base}/index");
-    println!("Clash/Mihomo: {base}/clash.yaml");
-    if has_singbox {
-        println!("sing-box:     {base}/sing-box.json");
+    let links = subscription_links(&base, &config, generation.as_ref(), args.argo);
+    for format in ARTIFACT_FORMATS {
+        if let Some(url) = links[format.id].as_str() {
+            println!("{:<14} {url}", format!("{}:", format.label));
+        }
     }
-    println!("Shadowrocket: {base}/shadowrocket.txt");
-    println!("URI:          {base}/uri.txt");
     if let Some(format) = args.qr_format.or(args.qr.then_some(QrFormat::Clash)) {
-        let payload = match format {
-            QrFormat::Clash => format!("{base}/clash.yaml"),
-            QrFormat::SingBox => {
-                if !has_singbox {
-                    return Err("当前未启用 sing-box 兼容节点，无 sing-box 订阅链接".into());
-                }
-                format!(
-                    "sing-box://import-remote-profile?url={}#{}",
-                    pct(&format!("{base}/sing-box.json")),
-                    pct(profile_name)
-                )
-            }
-            QrFormat::Shadowrocket => format!("{base}/shadowrocket.txt"),
+        let id = match format {
+            QrFormat::Clash => "clash",
+            QrFormat::SingBox => "sing_box",
+            QrFormat::Shadowrocket => "shadowrocket",
         };
-        print!("{}", qr::render_ansi(&payload)?);
+        let format = ARTIFACT_FORMATS
+            .iter()
+            .find(|format| format.id == id)
+            .unwrap();
+        let url = links[id]
+            .as_str()
+            .ok_or("当前未启用 sing-box 兼容节点，无 sing-box 订阅链接")?;
+        print!(
+            "{}",
+            qr::render_ansi(&format.qr_payload(url, profile_name, false))?
+        );
     }
     Ok(())
 }
 
-fn subscription_links(base: &str, has_singbox: bool) -> serde_json::Value {
+fn subscription_links(
+    base: &str,
+    cfg: &Config,
+    generation: Option<&store::GenerationMeta>,
+    argo: bool,
+) -> serde_json::Value {
     let mut links = serde_json::Map::new();
     links.insert("index".into(), json!(format!("{base}/index")));
-    links.insert("clash".into(), json!(format!("{base}/clash.yaml")));
-    if has_singbox {
-        links.insert("sing_box".into(), json!(format!("{base}/sing-box.json")));
+    for format in ARTIFACT_FORMATS {
+        let available = generation.map_or_else(
+            || match format.id {
+                "sing_box" if argo => cfg.argo.enabled && !cfg.argo.ws_inbounds.is_empty(),
+                "sing_box" => cfg
+                    .node_views()
+                    .iter()
+                    .any(|node| node.enabled && node.sing_box_compatible),
+                "clash" | "shadowrocket" | "uri" => true,
+                _ => false,
+            },
+            |generation| format.is_published(generation, argo),
+        );
+        if available {
+            links.insert(format.id.into(), json!(format.url(base)));
+        }
     }
-    links.insert(
-        "shadowrocket".into(),
-        json!(format!("{base}/shadowrocket.txt")),
-    );
-    links.insert("uri".into(), json!(format!("{base}/uri.txt")));
     serde_json::Value::Object(links)
 }
 

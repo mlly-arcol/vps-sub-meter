@@ -3,12 +3,11 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vps_sub_meter::{
     apply,
-    config::{Config, ConfigError, LIB_DIR, TrafficConfig, VAR_DIR, is_valid_hostname, pct},
+    config::{Config, ConfigError, LIB_DIR, TrafficConfig, VAR_DIR, is_valid_hostname},
     host_state, plan, qr, render, store, traffic,
 };
 
@@ -89,6 +88,12 @@ pub enum Action {
         email: String,
     },
     CertificateSelfSigned,
+    CertificateImportExternal {
+        #[serde(default)]
+        cert_path: Option<String>,
+        #[serde(default)]
+        key_path: Option<String>,
+    },
     CertificateAutoRenew {
         enabled: bool,
     },
@@ -137,6 +142,8 @@ impl Action {
                     "IP / HTTP"
                 } else if config.xray_fronts_443() {
                     "HTTPS / SNI 复用"
+                } else if config.is_external_cert() {
+                    "HTTPS / 外部证书"
                 } else {
                     "HTTPS"
                 };
@@ -296,20 +303,14 @@ impl Action {
             Self::CertificateStatus => {
                 let config = load_config(root)?;
                 let sni = certificate_name(&config)?;
-                if root
-                    .join(VAR_DIR)
-                    .join("certificates")
-                    .join(sni)
-                    .join("fullchain.pem")
-                    .is_file()
-                {
-                    script(
-                        root,
-                        "cert.sh",
-                        &["status", "--root", path_arg(root)?, sni],
-                        None,
-                        &mut output,
-                    )?;
+                let cert = render::cert_paths(root, &config);
+                if Path::new(&cert.fullchain).is_file() {
+                    let mut args = vec!["status", "--root", path_arg(root)?];
+                    if config.is_external_cert() {
+                        args.push("--external");
+                    }
+                    args.push(sni);
+                    script(root, "cert.sh", &args, None, &mut output)?;
                 } else {
                     output = format!("证书名称：{sni}\n未找到当前证书。");
                 }
@@ -319,6 +320,11 @@ impl Action {
                 let config = load_config(root)?;
                 if config.is_ip_mode() {
                     return Err("当前是 IP 模式，请先配置域名或使用自签证书".into());
+                }
+                if !config.manages_acme() {
+                    return Err(
+                        "当前为外部证书模式，不由本项目申请或续期，请使用「导入外部证书」同步有效证书".into(),
+                    );
                 }
                 let sni = certificate_name(&config)?;
                 match self {
@@ -353,11 +359,35 @@ impl Action {
                 }
                 script(root, "cert.sh", &["reload", sni], None, &mut output)?;
             }
+            Self::CertificateImportExternal {
+                cert_path,
+                key_path,
+            } => {
+                require_live(root)?;
+                let config = load_config(root)?;
+                let sources = match (cert_path.as_deref(), key_path.as_deref()) {
+                    (None, None) => None,
+                    (Some(cert), Some(key))
+                        if !cert.trim().is_empty() && !key.trim().is_empty() =>
+                    {
+                        Some((cert, key))
+                    }
+                    _ => return Err("请同时提供外部证书与私钥路径".into()),
+                };
+                return applied(apply::refresh_external_certificate(
+                    root,
+                    config.tls_sni(),
+                    sources,
+                ));
+            }
             Self::CertificateAutoRenew { enabled } => {
                 require_live(root)?;
                 let config = load_config(root)?;
                 if config.is_ip_mode() {
                     return Err("当前是 IP 模式，不支持域名证书自动续期".into());
+                }
+                if !config.manages_acme() {
+                    return Err("外部证书模式由证书所属方负责续期，无需开启项目自动续期".into());
                 }
                 let subcmd = if enabled {
                     "auto-enable"
@@ -438,7 +468,7 @@ pub fn state(root: &Path) -> Result<Value, String> {
             "cert_renew_timer": service_state("vps-sub-meter-cert-renew.timer"),
         })
     });
-    let cert_renewal = (initialized && !config.is_ip_mode())
+    let cert_renewal = (initialized && config.manages_acme())
         .then(|| store::read_cert_renew_status_for_domain(root, config.tls_sni()))
         .flatten();
     let argo_preferred_ip_count = render::client::load_argo_preferred_ips(root, &config).len();
@@ -447,6 +477,7 @@ pub fn state(root: &Path) -> Result<Value, String> {
         "config_error": config_error,
         "status": status,
         "status_error": status_error,
+        "nodes": config.node_views(),
         "initialized": initialized,
         "pending_changes": pending_changes,
         "revision": revision,
@@ -471,37 +502,29 @@ fn subscriptions(root: &Path, name: Option<&str>) -> Result<Value, String> {
         if links[part].is_null() {
             return Ok(Value::Null);
         }
-        let link = |format: &str| {
-            links[part][format]
+        let mut codes = serde_json::Map::new();
+        for format in render::ARTIFACT_FORMATS
+            .iter()
+            .filter(|format| format.panel_qr)
+        {
+            let code = links[part][format.id]
                 .as_str()
-                .ok_or("订阅地址缺失".to_owned())
-        };
-        let singbox = links[part]["sing_box"]
-            .as_str()
-            .map(|url| {
-                let payload = format!(
-                    "sing-box://import-remote-profile?url={}#{}",
-                    pct(url),
-                    pct(profile)
-                );
-                qr::render_svg(&payload)
-            })
-            .transpose()?;
-        let shadowrocket_sub = format!(
-            "sub://{}#{}",
-            STANDARD.encode(link("shadowrocket")?.as_bytes()),
-            pct(profile)
-        );
-        Ok(json!({
-            "clash": qr::render_svg(link("clash")?)?,
-            "sing_box": singbox,
-            "shadowrocket": qr::render_svg(&shadowrocket_sub)?,
-        }))
+                .map(|url| qr::render_svg(&format.qr_payload(url, profile, true)))
+                .transpose()?;
+            codes.insert(format.id.into(), json!(code));
+        }
+        Ok(Value::Object(codes))
     };
     let direct = codes("direct", &config.profile_name)?;
     let argo = codes("argo", &config.argo.profile_name)?;
+    let mut formats = vec![json!(["index", "订阅看板"])];
+    formats.extend(
+        render::ARTIFACT_FORMATS
+            .iter()
+            .map(|format| json!([format.id, format.label])),
+    );
     Ok(
-        json!({"links": links, "qr": {"direct": direct, "argo": argo}, "https": !config.is_ip_mode()}),
+        json!({"links": links, "qr": {"direct": direct, "argo": argo}, "https": config.has_tls_domain(), "formats": formats}),
     )
 }
 
@@ -587,17 +610,17 @@ fn configure(
                     None,
                     &mut output,
                 )?;
-            } else {
+            } else if config.manages_acme() {
                 issue(root, &config, email, &mut output)?;
             }
         } else if previous.is_none() {
             return Err("首次初始化配置请使用「部署配置」中的「预览部署」".into());
-        } else if previous
-            .as_ref()
-            .is_some_and(|old| old.tls_sni() != config.tls_sni())
-        {
+        } else if previous.as_ref().is_some_and(|old| {
+            old.tls_sni() != config.tls_sni()
+                || old.effective_cert_mode() != config.effective_cert_mode()
+        }) {
             return Err(
-                "变更订阅域名或切换 IP/HTTPS 模式需要重新签发证书，请使用「部署配置」中的「预览部署」或在「域名与 HTTPS」中点击「预览并启用 HTTPS」"
+                "变更订阅域名或切换 IP/ACME/外部证书模式需要同步 TLS 证书，请使用「部署配置」中的「预览部署」或在「域名与 HTTPS」中预览应用"
                     .into(),
             );
         }
@@ -715,9 +738,13 @@ fn certificate_name(config: &Config) -> Result<&str, String> {
 }
 
 fn allow_web_ports(root: &Path, config: &Config, output: &mut String) {
-    let acme = format!("{}/tcp", config.server.acme_port);
     let https = format!("{}/tcp", config.server.https_port);
-    let _ = script(root, "net.sh", &["sync-ufw", &acme, &https], None, output);
+    if config.manages_acme() {
+        let acme = format!("{}/tcp", config.server.acme_port);
+        let _ = script(root, "net.sh", &["sync-ufw", &acme, &https], None, output);
+    } else {
+        let _ = script(root, "net.sh", &["sync-ufw", &https], None, output);
+    }
 }
 
 fn issue(root: &Path, config: &Config, email: &str, output: &mut String) -> Result<(), String> {

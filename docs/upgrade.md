@@ -34,3 +34,17 @@ sudo bash /usr/local/lib/vps-sub-meter/upgrade.sh --force-templates
 ```
 
 > 已安装的部署可直接执行 `sudo /usr/local/lib/vps-sub-meter/upgrade.sh`。升级会把 `ly` 切换到随包提供的 Bash 菜单，`vsm` 专注命令行控制；v2.0+ 就地升级不再默认安装 `certbot` / `python3`（仅在从 `sub-srv` / `sbctl` 迁移时按需安装 `python3`）。
+
+## 四、与现有 HTTPS 网站共用主机
+
+在 `ly` 的域名菜单或面板的「域名与 HTTPS」中选外部证书，输入已有证书及私钥的绝对路径。为订阅选一个空闲的 HTTPS 端口，例如 8443。若网站占用 443，也为 REALITY 等启用的节点选择空闲端口。确认前查看部署预览，应用后用 `vsm sub` 获取带新端口的订阅链接和二维码。
+
+外部证书模式关闭项目的 ACME HTTP-01 监听与续期 timer。项目校验证书后发布仅供项目服务读取的副本。证书由原有组件继续续期，续期成功后用以下命令刷新项目副本。命令会使用主配置中保存的证书路径。
+
+```bash
+sudo vsm config refresh-external sub.example.com
+```
+
+若换证时源文件路径也更换，可在域名后追加新的 fullchain 路径和私钥路径。刷新失败时，项目保留之前的证书副本。卸载删除项目副本，管理员提供的源文件仍由原组件管理。
+
+旧版缺少资源归属记录时，卸载会保留已有全局内核和无法追溯原值的 sysctl 文件。回退到未支持外部证书的版本时，应同时恢复该版本可用的配置和配套脚本，并保留升级后最新的凭据状态和流量账本。

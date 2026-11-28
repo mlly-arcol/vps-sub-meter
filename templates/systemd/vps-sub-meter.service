@@ -17,6 +17,7 @@ ProtectSystem=strict
 ReadWritePaths=/var/lib/vps-sub-meter
 ReadOnlyPaths=/var/lib/vps-sub-meter/certificates /var/lib/vps-sub-meter/generations
 ExecStart=/usr/local/bin/vps-sub-meter serve
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
 
