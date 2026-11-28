@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use crate::config::{CONFIG_REL, Config, VAR_DIR};
+use crate::host_state;
 use crate::render::{self, ClientBundle, CompiledDeployment};
 use crate::secrets::{Secrets, random_hex};
 use crate::serve::{SERVE_READY_REL, ServeReady};
@@ -327,6 +328,15 @@ impl HostOps for LiveHostOps {
 }
 
 pub fn check_kernel_config(binary: &Path, is_xray: bool, json_doc: &str) -> Result<(), ApplyError> {
+    check_kernel_config_with_asset(binary, is_xray, json_doc, None)
+}
+
+pub fn check_kernel_config_with_asset(
+    binary: &Path,
+    is_xray: bool,
+    json_doc: &str,
+    xray_asset_dir: Option<&Path>,
+) -> Result<(), ApplyError> {
     let mut tmp = tempfile::Builder::new().suffix(".json").tempfile()?;
     std::io::Write::write_all(&mut tmp, json_doc.as_bytes())?;
     std::io::Write::flush(&mut tmp)?;
@@ -338,7 +348,10 @@ pub fn check_kernel_config(binary: &Path, is_xray: bool, json_doc: &str) -> Resu
     let mut cmd = Command::new(binary);
     cmd.args(args).arg(tmp.path());
     if is_xray {
-        cmd.env("XRAY_LOCATION_ASSET", "/usr/local/share/xray");
+        let asset = xray_asset_dir
+            .map(PathBuf::from)
+            .unwrap_or_else(|| host_state::resolve_xray_asset_dir(Path::new("/")));
+        cmd.env("XRAY_LOCATION_ASSET", asset);
     }
     let out = cmd.output()?;
     if out.status.success() {
@@ -533,7 +546,16 @@ fn strip_hy2_hooks(unit_text: &str) -> String {
         .join("\n")
 }
 
-fn render_singbox_unit(config: &Config) -> String {
+fn render_xray_unit(root: &Path) -> String {
+    let xray_bin = host_state::resolve_core_unit_exec_path(root, "xray");
+    let asset_dir = host_state::resolve_xray_asset_unit_path(root);
+    UNIT_XRAY
+        .replace("{{XRAY_BIN}}", &xray_bin)
+        .replace("{{XRAY_ASSET_DIR}}", &asset_dir)
+}
+
+fn render_singbox_unit(root: &Path, config: &Config) -> String {
+    let sb_bin = host_state::resolve_core_unit_exec_path(root, "sing-box");
     let hop_hooks = if config.nodes.hysteria2_hop.enabled
         && let Ok(Some((start, end))) = config.parse_hop_range()
     {
@@ -545,7 +567,9 @@ fn render_singbox_unit(config: &Config) -> String {
     } else {
         "ExecStartPre=+/usr/local/lib/vps-sub-meter/net.sh cleanup-hy2\n".to_owned()
     };
-    UNIT_SINGBOX.replace("{{HY2_HOOKS}}", &hop_hooks)
+    UNIT_SINGBOX
+        .replace("{{HY2_HOOKS}}", &hop_hooks)
+        .replace("{{SINGBOX_BIN}}", &sb_bin)
 }
 
 fn serve_listener_or_tls_changed(old: Option<&Config>, new: &Config) -> bool {
@@ -581,8 +605,8 @@ fn apply_with_keys(
         None => (Config::load(root)?, None),
     };
 
-    let xray_bin = find_bin(root, "usr/local/bin/xray");
-    let sb_bin = find_bin(root, "usr/local/bin/sing-box");
+    let xray_bin = host_state::resolve_core_binary(root, "xray");
+    let sb_bin = host_state::resolve_core_binary(root, "sing-box");
 
     let previous = Secrets::load_or_default(root)?;
     let mut secrets = if rotate_keys {
@@ -769,8 +793,9 @@ fn execute_differential_commit(
     let sb_json_changed =
         backups[4].bytes.as_deref() != compiled.singbox_server.as_deref().map(str::as_bytes);
     let vsm_unit_changed = backups[5].bytes.as_deref() != Some(UNIT_VSM.as_bytes());
-    let xray_unit_changed = backups[6].bytes.as_deref() != Some(UNIT_XRAY.as_bytes());
-    let sb_unit_next = render_singbox_unit(config);
+    let xray_unit_next = render_xray_unit(root);
+    let xray_unit_changed = backups[6].bytes.as_deref() != Some(xray_unit_next.as_bytes());
+    let sb_unit_next = render_singbox_unit(root, config);
     let sb_unit_non_hy2_changed = backups[7]
         .bytes
         .as_deref()
@@ -977,23 +1002,29 @@ fn preflight_kernels(
     sb_bin: Option<&Path>,
 ) -> Result<(), ApplyError> {
     let require = root == Path::new("/");
+    let asset_dir = host_state::resolve_xray_asset_dir(root);
     for (doc_opt, bin_opt, is_xray, err_msg) in [
         (
             &compiled.xray_server,
             xray_bin,
             true,
-            "未找到 /usr/local/bin/xray，请先运行 cores.sh",
+            "未找到 xray 二进制，请先运行 cores.sh",
         ),
         (
             &compiled.singbox_server,
             sb_bin,
             false,
-            "未找到 /usr/local/bin/sing-box，请先运行 cores.sh",
+            "未找到 sing-box 二进制，请先运行 cores.sh",
         ),
     ] {
         let Some(doc) = doc_opt else { continue };
         match bin_opt {
-            Some(bin) => check_kernel_config(bin, is_xray, doc)?,
+            Some(bin) => check_kernel_config_with_asset(
+                bin,
+                is_xray,
+                doc,
+                is_xray.then_some(asset_dir.as_path()),
+            )?,
             None if require => return Err(ApplyError::System(err_msg.into())),
             None => {}
         }
@@ -1087,11 +1118,6 @@ fn restore_files(backups: &[FileBackup], error: ApplyError) -> ApplyError {
     }
 }
 
-fn find_bin(root: &Path, rel: &str) -> Option<PathBuf> {
-    let p = root.join(rel);
-    p.is_file().then_some(p)
-}
-
 pub fn write_systemd_units(root: &Path, config: &Config) -> Result<(), ApplyError> {
     let unit_dir = root.join("etc/systemd/system");
     fs::create_dir_all(&unit_dir)?;
@@ -1101,13 +1127,14 @@ pub fn write_systemd_units(root: &Path, config: &Config) -> Result<(), ApplyErro
         UNIT_VSM.as_bytes(),
         0o644,
     )?;
+    let xray_unit = render_xray_unit(root);
     store::write_atomic(
         &unit_dir.join("vps-sub-meter-xray.service"),
-        UNIT_XRAY.as_bytes(),
+        xray_unit.as_bytes(),
         0o644,
     )?;
 
-    let sb_unit = render_singbox_unit(config);
+    let sb_unit = render_singbox_unit(root, config);
     store::write_atomic(
         &unit_dir.join("vps-sub-meter-singbox.service"),
         sb_unit.as_bytes(),
@@ -1528,6 +1555,14 @@ mod tests {
         )
         .unwrap();
         assert!(sb_unit.contains("net.sh apply-hy2 eth0 30000-35000 34443"));
+        assert!(sb_unit.contains("ExecStart=/usr/local/lib/vps-sub-meter/bin/sing-box"));
+        let xray_unit = fs::read_to_string(
+            dir.path()
+                .join("etc/systemd/system/vps-sub-meter-xray.service"),
+        )
+        .unwrap();
+        assert!(xray_unit.contains("ExecStart=/usr/local/lib/vps-sub-meter/bin/xray"));
+        assert!(xray_unit.contains("XRAY_LOCATION_ASSET=/usr/local/lib/vps-sub-meter/share/xray"));
 
         let renew_service = fs::read_to_string(
             dir.path()
@@ -1690,5 +1725,51 @@ mod tests {
         let mut argo_off = cfg.clone();
         argo_off.argo.enabled = false;
         assert!(has_pending_changes(dir.path(), &argo_off, Some(&legacy)));
+    }
+
+    #[test]
+    fn resolves_legacy_external_and_managed_core_paths_and_supports_singbox_only_without_xray() {
+        // 1. Legacy global binary without host-state is reused in systemd units.
+        let legacy_dir = tempfile::tempdir().unwrap();
+        let legacy_xray = legacy_dir.path().join("usr/local/bin/xray");
+        fs::create_dir_all(legacy_xray.parent().unwrap()).unwrap();
+        fs::write(&legacy_xray, b"legacy-xray").unwrap();
+        let mut cfg = Config {
+            domain: "sub.example.com".into(),
+            public_ip: "203.0.113.10".into(),
+            ..crate::config::test_defaults()
+        };
+        assert_eq!(
+            host_state::resolve_core_unit_exec_path(legacy_dir.path(), "xray"),
+            "/usr/local/bin/xray"
+        );
+        // External override via host-state takes precedence.
+        let mut state = host_state::HostState::default();
+        state.cores.xray = Some(host_state::CoreRecord {
+            ownership: host_state::CoreOwnership::External,
+            bin: Some("/opt/xray/xray".into()),
+            asset_dir: Some("/opt/xray/assets".into()),
+        });
+        state.save(legacy_dir.path()).unwrap();
+        write_systemd_units(legacy_dir.path(), &cfg).unwrap();
+        let xray_unit = fs::read_to_string(
+            legacy_dir
+                .path()
+                .join("etc/systemd/system/vps-sub-meter-xray.service"),
+        )
+        .unwrap();
+        assert!(xray_unit.contains("ExecStart=/opt/xray/xray"));
+        assert!(xray_unit.contains("XRAY_LOCATION_ASSET=/opt/xray/assets"));
+
+        // 2. Sing-box only config applies cleanly with zero xray binary or xray secrets.
+        let sb_dir = tempfile::tempdir().unwrap();
+        cfg.nodes.vless_reality_pqc.enabled = false;
+        cfg.nodes.vless_xhttp_pqc.enabled = false;
+        cfg.save(sb_dir.path()).unwrap();
+        let rep = apply_all(sb_dir.path()).unwrap();
+        assert_eq!(rep.direct_nodes, 3);
+        assert_eq!(rep.singbox_nodes, 3);
+        assert!(!sb_dir.path().join(XRAY_CONFIG_REL).exists());
+        assert!(sb_dir.path().join(SINGBOX_CONFIG_REL).exists());
     }
 }

@@ -83,6 +83,22 @@ pub struct PrepareArgs {
     /// 覆盖单个节点端口，可重复指定，例如 anytls_tcp=24443
     #[arg(long = "port", value_parser = parse_node_port, value_name = "节点=端口")]
     node_ports: Vec<(NodeName, u16)>,
+    /// 协议预设组合（full 双核五节点 / xray-only / singbox-only）
+    #[arg(long, value_enum)]
+    preset: Option<Preset>,
+    /// 启用指定节点（可重复）
+    #[arg(long = "enable-node", value_enum)]
+    enable_nodes: Vec<NodeName>,
+    /// 停用指定节点（可重复）
+    #[arg(long = "disable-node", value_enum)]
+    disable_nodes: Vec<NodeName>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Preset {
+    Full,
+    XrayOnly,
+    SingboxOnly,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -103,6 +119,16 @@ enum NodeName {
 }
 
 impl NodeName {
+    fn enabled(self, config: &mut Config) -> &mut bool {
+        match self {
+            Self::VlessRealityPqc => &mut config.nodes.vless_reality_pqc.enabled,
+            Self::VlessXhttpPqc => &mut config.nodes.vless_xhttp_pqc.enabled,
+            Self::AnytlsTcp => &mut config.nodes.anytls_tcp.enabled,
+            Self::Hysteria2Hop => &mut config.nodes.hysteria2_hop.enabled,
+            Self::TuicBbr => &mut config.nodes.tuic_bbr.enabled,
+        }
+    }
+
     fn port(self, config: &mut Config) -> &mut u16 {
         match self {
             Self::VlessRealityPqc => &mut config.nodes.vless_reality_pqc.port,
@@ -185,6 +211,35 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
             config.interface = args.interface.unwrap_or(config.interface);
             config.traffic.monthly_gb = args.monthly_gib.unwrap_or(config.traffic.monthly_gb);
             config.traffic.reset_day = args.reset_day.unwrap_or(config.traffic.reset_day);
+            if let Some(preset) = args.preset {
+                match preset {
+                    Preset::Full => {
+                        for &node in NodeName::value_variants() {
+                            *node.enabled(&mut config) = true;
+                        }
+                    }
+                    Preset::XrayOnly => {
+                        config.nodes.vless_reality_pqc.enabled = true;
+                        config.nodes.vless_xhttp_pqc.enabled = true;
+                        config.nodes.anytls_tcp.enabled = false;
+                        config.nodes.hysteria2_hop.enabled = false;
+                        config.nodes.tuic_bbr.enabled = false;
+                    }
+                    Preset::SingboxOnly => {
+                        config.nodes.vless_reality_pqc.enabled = false;
+                        config.nodes.vless_xhttp_pqc.enabled = false;
+                        config.nodes.anytls_tcp.enabled = true;
+                        config.nodes.hysteria2_hop.enabled = true;
+                        config.nodes.tuic_bbr.enabled = true;
+                    }
+                }
+            }
+            for node in args.enable_nodes {
+                *node.enabled(&mut config) = true;
+            }
+            for node in args.disable_nodes {
+                *node.enabled(&mut config) = false;
+            }
             match args
                 .ports
                 .unwrap_or(if fresh && args.node_ports.is_empty() {

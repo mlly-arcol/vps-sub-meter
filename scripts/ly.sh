@@ -620,20 +620,33 @@ collect_core_and_versions() {
   fi
   CUR_VSM_VER=$(normalize_ver "$vsm_ver")
 
-  if [[ $root == / && -x /usr/local/bin/xray ]]; then
-    xray_ver=$(/usr/local/bin/xray version 2>/dev/null | awk 'NR==1{print $2}' || true)
-    CUR_XRAY_VER=$(normalize_ver "${xray_ver:-未知}")
-  elif [[ -x $prefix/usr/local/bin/xray ]]; then
-    CUR_XRAY_VER='已部署'
+  local xray_bin='' sb_bin=''
+  for xray_bin in "$prefix/usr/local/lib/vps-sub-meter/bin/xray" "$prefix/usr/local/bin/xray"; do
+    [[ -x $xray_bin ]] && break
+    xray_bin=''
+  done
+  if [[ -n $xray_bin ]]; then
+    if [[ $root == / ]]; then
+      xray_ver=$("$xray_bin" version 2>/dev/null | awk 'NR==1{print $2}' || true)
+      CUR_XRAY_VER=$(normalize_ver "${xray_ver:-未知}")
+    else
+      CUR_XRAY_VER='已部署'
+    fi
   else
     CUR_XRAY_VER='未安装'
   fi
 
-  if [[ $root == / && -x /usr/local/bin/sing-box ]]; then
-    sb_ver=$(/usr/local/bin/sing-box version 2>/dev/null | awk 'NR==1{print $3}' || true)
-    CUR_SB_VER=$(normalize_ver "${sb_ver:-未知}")
-  elif [[ -x $prefix/usr/local/bin/sing-box ]]; then
-    CUR_SB_VER='已部署'
+  for sb_bin in "$prefix/usr/local/lib/vps-sub-meter/bin/sing-box" "$prefix/usr/local/bin/sing-box"; do
+    [[ -x $sb_bin ]] && break
+    sb_bin=''
+  done
+  if [[ -n $sb_bin ]]; then
+    if [[ $root == / ]]; then
+      sb_ver=$("$sb_bin" version 2>/dev/null | awk 'NR==1{print $3}' || true)
+      CUR_SB_VER=$(normalize_ver "${sb_ver:-未知}")
+    else
+      CUR_SB_VER='已部署'
+    fi
   else
     CUR_SB_VER='未安装'
   fi
@@ -1179,7 +1192,7 @@ direct_nodes=(vless_reality_pqc vless_xhttp_pqc anytls_tcp hysteria2_hop tuic_bb
 initialize() {
   local current host domain ip interface quota reset_day node candidate email='' mode sni
   local acme_port https_port
-  local detected default_ip replace=() show=() port_args=() keep_label='使用模板默认端口'
+  local detected default_ip replace=() show=() port_args=() proto_args=() keep_label='使用模板默认端口'
   menu_heading '初始化 / 重新配置'
   printf '  回车采用方括号中的默认值，输入 0 返回主菜单。\n\n'
   if [[ -e $config_path || -L $config_path ]]; then
@@ -1187,6 +1200,24 @@ initialize() {
     keep_label='沿用当前端口'
   else
     show=(--defaults)
+    menu_section '选择协议与内核方案'
+    menu_item 1 '完整五节点双核 (Xray + sing-box · 常驻 3 进程)'
+    menu_item 2 'Xray 单核 (REALITY + XHTTP PQC · 常驻 2 进程)'
+    menu_item 3 'sing-box 单核 (AnyTLS + Hy2 + TUIC · 常驻 2 进程)'
+    menu_item 4 '自定义启用节点'
+    menu_item 0 '返回主菜单'
+    choose 4 '选择协议方案' 1 || return 0
+    case $answer in
+      1) proto_args=(--preset=full) ;;
+      2) proto_args=(--preset=xray-only) ;;
+      3) proto_args=(--preset=singbox-only) ;;
+      4)
+        for node in "${direct_nodes[@]}"; do
+          confirm "启用节点 $node" 1 || { proto_args+=("--disable-node=$node"); continue; }
+          proto_args+=("--enable-node=$node")
+        done
+        ;;
+    esac
   fi
   current=$(vsm config show "${show[@]}") || return 1
   default_ip=$(jq -r '.public_ip' <<<"$current") || return 1
@@ -1240,12 +1271,14 @@ initialize() {
       ;;
   esac
   if ! candidate=$(vsm config prepare --domain="$domain" --public-ip="$ip" --interface="$interface" \
-    --monthly-gib="$quota" --reset-day="$reset_day" "${port_args[@]}"); then
+    --monthly-gib="$quota" --reset-day="$reset_day" "${proto_args[@]}" "${port_args[@]}"); then
     pause_if_interactive
     return 1
   fi
-  local base_rev=''
+  local base_rev='' needed_cores='xray,sing-box'
   base_rev=$(jq -r '.base_revision // ""' <<<"$candidate") || return 1
+  needed_cores=$(jq -r 'if .plan then ([.plan.required_cores[] | select(.enabled and (.name == "xray" or .name == "sing-box")) | .name] | join(",")) else "xray,sing-box" end' <<<"$candidate") || needed_cores='xray,sing-box'
+  [[ -n $needed_cores ]] || needed_cores='none'
   mode=$(jq -r '.mode' <<<"$candidate") || return 1
   sni=$(jq -r '.tls_sni' <<<"$candidate") || return 1
   if [[ $mode != ip ]]; then
@@ -1254,8 +1287,8 @@ initialize() {
   fi
   menu_section '部署预览'
   jq -r '"部署模式：\(.mode)  网卡：\(.config.interface)  月额度：\(.config.traffic.monthly_gb) GiB  重置日：\(.config.traffic.reset_day)",
-    (.config.nodes[] | "  \(.name): \(.port)"),
-    (if .plan then "  需要内核：\([.plan.required_cores[] | select(.enabled) | .name] | join(", "))  预期常驻进程：\(.plan.expected_resident_processes | length) 个" else empty end)' <<<"$candidate" || return 1
+    (.config.nodes[] | select(.enabled) | "  \(.name): \(.port)"),
+    (if .plan then "  需要内核：\([.plan.required_cores[] | select(.enabled) | .name] | join(", "))  预期常驻进程：\(.plan.expected_resident_processes | length) 个 (\(.plan.expected_resident_processes | join(", ")))" else empty end)' <<<"$candidate" || return 1
   if [[ $mode == ip ]]; then
     printf '警告：未配置域名，订阅使用明文 HTTP。请通过可信渠道导入带证书指纹的客户端配置，或绑定域名启用 HTTPS。\n' >&2
   else
@@ -1265,7 +1298,7 @@ initialize() {
 
   local rc=0
   if [[ $root == / ]]; then
-    "$script_dir/cores.sh" ensure || rc=$?
+    "$script_dir/cores.sh" ensure --cores "$needed_cores" || rc=$?
     if ((rc == 0)); then
       if [[ $mode == ip ]]; then
         "$script_dir/cert.sh" self-signed "$sni" || rc=$?
@@ -1464,11 +1497,17 @@ update_cores() {
     [[ $answer == 2 ]] && { manage_network_tune; return $?; }
   fi
   if [[ $root == / ]]; then
+    local cores_opt=()
+    if [[ -e $config_path ]]; then
+      local cfg_cores
+      cfg_cores=$(vsm plan --json 2>/dev/null | jq -r '[.required_cores[] | select(.enabled and (.name == "xray" or .name == "sing-box")) | .name] | join(",")' 2>/dev/null || true)
+      [[ -n $cfg_cores ]] && cores_opt=(--cores "$cfg_cores")
+    fi
     if ((use_latest)); then
       XRAY_VERSION="${LATEST_XRAY_VER:-}" SING_BOX_VERSION="${LATEST_SB_VER:-}" \
-        bash "$script_dir/cores.sh" update || rc=$?
+        bash "$script_dir/cores.sh" update "${cores_opt[@]}" || rc=$?
     else
-      bash "$script_dir/cores.sh" update || rc=$?
+      bash "$script_dir/cores.sh" update "${cores_opt[@]}" || rc=$?
     fi
   fi
   if ((rc == 0)) && [[ -e $config_path ]]; then

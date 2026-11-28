@@ -1062,3 +1062,49 @@ fn config_apply_enforces_base_revision_for_initial_and_concurrent_edits() {
     let plan_out = sandbox.json(&["plan", "--json"]);
     assert_eq!(plan_out["base_revision"], rev);
 }
+
+#[test]
+fn prepare_presets_and_plan_compute_exact_required_cores_and_resident_process_counts() {
+    let sandbox = Sandbox::new();
+
+    // Xray-only preset: 2 resident processes (vsm, xray), sing-box not required.
+    let xray_only = sandbox.prepare(&["--preset", "xray-only", "--ports", "keep"]);
+    let xray_procs = xray_only["plan"]["expected_resident_processes"]
+        .as_array()
+        .unwrap();
+    assert_eq!(xray_procs.len(), 2);
+    assert!(xray_procs.iter().any(|p| p == "xray"));
+    assert!(!xray_procs.iter().any(|p| p == "sing-box"));
+
+    // Sing-box-only preset: 2 resident processes (vsm, sing-box), xray not required.
+    let sb_only = sandbox.prepare(&["--preset", "singbox-only", "--ports", "keep"]);
+    let sb_procs = sb_only["plan"]["expected_resident_processes"]
+        .as_array()
+        .unwrap();
+    assert_eq!(sb_procs.len(), 2);
+    assert!(sb_procs.iter().any(|p| p == "sing-box"));
+    assert!(!sb_procs.iter().any(|p| p == "xray"));
+
+    // Full five-node dual-core: 3 resident processes.
+    let full = sandbox.prepare(&["--preset", "full", "--ports", "keep"]);
+    assert_eq!(
+        full["plan"]["expected_resident_processes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // Sing-box-only + Argo enabled with default Xray WS inbound counts cloudflared + xray -> 4 processes.
+    let mut argo_cfg = sb_only["config"].clone();
+    argo_cfg["argo"]["enabled"] = json!(true);
+    argo_cfg["argo"]["tunnel_domain"] = json!("tunnel.example.com");
+    argo_cfg["argo"]["sub_domain"] = json!("argo.example.com");
+    let argo_plan =
+        serde_json::from_str::<Value>(&sandbox.ok(&["plan", "--json", "--stdin"], Some(&argo_cfg)))
+            .unwrap();
+    let argo_procs = argo_plan["expected_resident_processes"].as_array().unwrap();
+    assert_eq!(argo_procs.len(), 4);
+    assert!(argo_procs.iter().any(|p| p == "cloudflared"));
+    assert!(argo_procs.iter().any(|p| p == "xray"));
+}

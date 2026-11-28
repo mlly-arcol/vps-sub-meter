@@ -175,6 +175,42 @@ pub fn resolve_under_root(root: &Path, raw_path: &str) -> PathBuf {
     }
 }
 
+/// Returns the systemd unit path for a core binary (`host-state` override ->
+/// managed `/usr/local/lib/vps-sub-meter/bin/<name>` -> legacy `/usr/local/bin/<name>`
+/// if only the legacy binary exists).
+pub fn resolve_core_unit_exec_path(root: &Path, name: &str) -> String {
+    if let Ok(state) = HostState::load_or_default(root)
+        && let Some(rec) = state.core_record(name)
+        && let Some(bin) = rec.bin.as_deref()
+    {
+        return bin.to_owned();
+    }
+    let managed = root.join(MANAGED_BIN_DIR_REL).join(name);
+    let legacy = root.join("usr/local/bin").join(name);
+    if !managed.is_file() && legacy.is_file() {
+        format!("/usr/local/bin/{name}")
+    } else {
+        format!("/{MANAGED_BIN_DIR_REL}/{name}")
+    }
+}
+
+/// Returns the systemd unit `XRAY_LOCATION_ASSET` path.
+pub fn resolve_xray_asset_unit_path(root: &Path) -> String {
+    if let Ok(state) = HostState::load_or_default(root)
+        && let Some(rec) = state.cores.xray.as_ref()
+        && let Some(dir) = rec.asset_dir.as_deref()
+    {
+        return dir.to_owned();
+    }
+    let managed = root.join(MANAGED_XRAY_ASSET_REL);
+    let legacy = root.join(LEGACY_XRAY_ASSET_REL);
+    if !managed.is_dir() && legacy.is_dir() {
+        format!("/{LEGACY_XRAY_ASSET_REL}")
+    } else {
+        format!("/{MANAGED_XRAY_ASSET_REL}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

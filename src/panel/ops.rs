@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use vps_sub_meter::{
     apply,
     config::{Config, ConfigError, LIB_DIR, TrafficConfig, VAR_DIR, is_valid_hostname, pct},
-    plan, qr, render, store, traffic,
+    host_state, plan, qr, render, store, traffic,
 };
 
 use crate::admin;
@@ -236,7 +236,21 @@ impl Action {
             }
             Self::CoreUpdate => {
                 require_live(root)?;
-                script(root, "cores.sh", &["update"], None, &mut output)?;
+                let cores_arg = Config::load(root)
+                    .ok()
+                    .map(|cfg| required_cores_csv(&cfg))
+                    .filter(|s| !s.is_empty());
+                if let Some(cores) = cores_arg {
+                    script(
+                        root,
+                        "cores.sh",
+                        &["update", "--cores", &cores],
+                        None,
+                        &mut output,
+                    )?;
+                } else {
+                    script(root, "cores.sh", &["update"], None, &mut output)?;
+                }
                 if Config::path(root).exists() {
                     let result = applied(apply::apply_all(root)).map_err(|error| {
                         format!("内核已更新，重新应用配置失败。\n{output}\n{error}")
@@ -553,7 +567,16 @@ fn configure(
         if matches!(change, Change::Deploy)
             || (matches!(change, Change::BindDomain) && previous.is_none())
         {
-            script(root, "cores.sh", &["ensure"], None, &mut output)?;
+            let cores = required_cores_csv(&config);
+            if !cores.is_empty() {
+                script(
+                    root,
+                    "cores.sh",
+                    &["ensure", "--cores", &cores],
+                    None,
+                    &mut output,
+                )?;
+            }
         }
         if matches!(change, Change::Deploy | Change::BindDomain) {
             if config.is_ip_mode() {
@@ -803,8 +826,20 @@ fn detect_network(root: &Path) -> Result<Value, String> {
     Ok(json!({"interface": iface, "public_ip": ip}))
 }
 
+fn required_cores_csv(config: &Config) -> String {
+    let mut cores = Vec::new();
+    if config.any_xray_enabled() {
+        cores.push("xray");
+    }
+    if config.any_singbox_enabled() {
+        cores.push("sing-box");
+    }
+    cores.join(",")
+}
+
 fn version(root: &Path, binary: &str) -> Option<String> {
-    let mut command = Command::new(root.join("usr/local/bin").join(binary));
+    let bin_path = host_state::resolve_core_binary(root, binary)?;
+    let mut command = Command::new(bin_path);
     command.arg(if binary == "cloudflared" {
         "--version"
     } else {

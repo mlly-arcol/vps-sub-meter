@@ -8,14 +8,14 @@ Type=simple
 User=xray
 Group=xray
 SupplementaryGroups=vsm-cert
-Environment=XRAY_LOCATION_ASSET=/usr/local/share/xray
+Environment=XRAY_LOCATION_ASSET={{XRAY_ASSET_DIR}}
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=strict
-ExecStart=/usr/local/bin/xray run -c /etc/vps-sub-meter/xray/config.json
+ExecStart={{XRAY_BIN}} run -c /etc/vps-sub-meter/xray/config.json
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=1048576

@@ -124,6 +124,13 @@ elif expr == '.cores[$k].asset_dir // empty':
     v = (data.get("cores", {}).get(str_vars["k"]) or {}).get("asset_dir")
     if v:
         print(v)
+elif expr.startswith('.cores[$k] = ('):
+    data.setdefault("cores", {})
+    rec = {"ownership": str_vars["own"], "bin": str_vars["bin"]}
+    if str_vars.get("asset"):
+        rec["asset_dir"] = str_vars["asset"]
+    data["cores"][str_vars["k"]] = rec
+    print(json.dumps(data))
 else:
     raise SystemExit(f"Unsupported test jq expr: {expr}")
 """,
@@ -298,6 +305,59 @@ fi
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertFalse(managed_xray.exists())
             self.assertTrue(external_sb.exists())
+
+    def test_cores_sh_selective_ensure_external_reuse_and_managed_migration(self):
+        cores_sh = to_bash_path(REPO_ROOT / "scripts/cores.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir(parents=True)
+            ensure_test_jq(fake_bin)
+            # Fail loudly if curl is ever invoked for an unselected core!
+            (fake_bin / "curl").write_text("#!/usr/bin/env bash\nexit 88\n", encoding="utf-8", newline="\n")
+
+            # Seed legacy global xray & sing-box binaries reporting sufficient versions
+            global_bin = root / "usr/local/bin"
+            global_bin.mkdir(parents=True)
+            (global_bin / "xray").write_text(
+                "#!/usr/bin/env bash\necho 'Xray 26.11.9 (custom)'\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (global_bin / "sing-box").write_text(
+                "#!/usr/bin/env bash\necho 'sing-box version 1.14.2'\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (root / "usr/local/share/xray").mkdir(parents=True)
+
+            root_b = to_bash_path(root)
+            fake_b = to_bash_path(fake_bin)
+            # 1) Register external xray and run ensure --cores xray (sing-box untouched, curl never called)
+            res1 = run_bash(
+                f"""
+                chmod +x '{fake_b}'/* '{root_b}/usr/local/bin/xray' '{root_b}/usr/local/bin/sing-box'
+                export PATH='{fake_b}':"$PATH"
+                bash '{cores_sh}' ensure --root '{root_b}' --cores xray --use-existing xray=/usr/local/bin/xray
+                """,
+            )
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            state1 = (root / "var/lib/vps-sub-meter/host-state.json").read_text(encoding="utf-8")
+            self.assertIn('"external"', state1)
+            self.assertFalse((root / "usr/local/lib/vps-sub-meter/bin/sing-box").exists())
+
+            # 2) Migrate legacy globals into project-managed directory
+            res2 = run_bash(
+                f"""
+                export PATH='{fake_b}':"$PATH"
+                bash '{cores_sh}' ensure --root '{root_b}' --cores xray,sing-box --migrate-managed
+                """,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertTrue((root / "usr/local/lib/vps-sub-meter/bin/xray").is_file())
+            self.assertTrue((root / "usr/local/lib/vps-sub-meter/bin/sing-box").is_file())
+            state2 = (root / "var/lib/vps-sub-meter/host-state.json").read_text(encoding="utf-8")
+            self.assertIn('"managed"', state2)
 
 
 if __name__ == "__main__":

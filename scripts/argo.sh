@@ -3,16 +3,77 @@ set -euo pipefail
 
 # Optional Cloudflare Tunnel (`cloudflared`) setup over strict HTTP/2 TCP.
 
+VSM_ROOT="${VSM_ROOT:-/}"
+prefix="${VSM_ROOT%/}"
+[[ "$VSM_ROOT" == "/" ]] && prefix=""
+
 CMD="${1:-}"
 shift || true
-ARGO_DIR=/etc/cloudflared
-TOKEN_FILE=$ARGO_DIR/vps-sub-meter-argo.token
-INGRESS_FILE=$ARGO_DIR/vps-sub-meter-argo.yml
-ARGO_UNIT=vps-sub-meter-argo.service
-UNIT_FILE=/etc/systemd/system/$ARGO_UNIT
+ARGO_DIR="${prefix}/etc/cloudflared"
+TOKEN_FILE="${ARGO_DIR}/vps-sub-meter-argo.token"
+INGRESS_FILE="${ARGO_DIR}/vps-sub-meter-argo.yml"
+ARGO_UNIT="vps-sub-meter-argo.service"
+UNIT_FILE="${prefix}/etc/systemd/system/${ARGO_UNIT}"
+MANAGED_CF="${prefix}/usr/local/lib/vps-sub-meter/bin/cloudflared"
+HOST_STATE="${prefix}/var/lib/vps-sub-meter/host-state.json"
+
+record_cloudflared_state() {
+  local ownership=${1:?} bin_path=${2:?}
+  command -v jq >/dev/null 2>&1 || return 0
+  mkdir -p "$(dirname "$HOST_STATE")"
+  if [[ ! -f "$HOST_STATE" ]]; then
+    cat >"$HOST_STATE" <<'EOF'
+{
+  "schema": 1,
+  "accounts_created": [],
+  "groups_created": [],
+  "dirs_created": [],
+  "units_managed": [],
+  "cores": {},
+  "ufw_rules": [],
+  "sysctl": {
+    "managed_file": null,
+    "keys": {}
+  }
+}
+EOF
+    chmod 0640 "$HOST_STATE"
+  fi
+  local tmp
+  tmp=$(mktemp "$(dirname "$HOST_STATE")/.host-state.XXXXXX")
+  jq --arg own "$ownership" --arg bin "$bin_path" \
+    '.cores.cloudflared = {ownership: $own, bin: $bin}' "$HOST_STATE" >"$tmp"
+  chmod 0640 "$tmp"
+  mv -f "$tmp" "$HOST_STATE"
+}
+
+resolve_cloudflared() {
+  local rec_bin=""
+  if [[ -r "$HOST_STATE" ]] && command -v jq >/dev/null 2>&1; then
+    rec_bin=$(jq -r '.cores.cloudflared.bin // empty' "$HOST_STATE" 2>/dev/null || true)
+    if [[ -n "$rec_bin" ]]; then
+      local p="$rec_bin"
+      [[ "$VSM_ROOT" != "/" ]] && p="${prefix}/${rec_bin#/}"
+      if [[ -x "$p" ]]; then
+        printf '%s' "$rec_bin"
+        return 0
+      fi
+    fi
+  fi
+  if [[ -x "$MANAGED_CF" ]]; then
+    printf '%s' "/usr/local/lib/vps-sub-meter/bin/cloudflared"
+    return 0
+  fi
+  if [[ -x "${prefix}/usr/local/bin/cloudflared" ]]; then
+    record_cloudflared_state "external" "/usr/local/bin/cloudflared"
+    printf '%s' "/usr/local/bin/cloudflared"
+    return 0
+  fi
+  return 1
+}
 
 install_cloudflared() {
-  if [[ -x /usr/local/bin/cloudflared ]]; then
+  if resolve_cloudflared >/dev/null 2>&1; then
     return 0
   fi
   case "$(dpkg --print-architecture)" in
@@ -20,11 +81,13 @@ install_cloudflared() {
     arm64) arch="arm64" ;;
     *) echo "不支持的架构" >&2; exit 2 ;;
   esac
+  mkdir -p "$(dirname "$MANAGED_CF")"
   curl -fsSL --proto '=https' --retry 3 \
-    -o /usr/local/bin/.cloudflared.new \
+    -o "${MANAGED_CF}.new" \
     "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${arch}"
-  chmod 0755 /usr/local/bin/.cloudflared.new
-  mv -f /usr/local/bin/.cloudflared.new /usr/local/bin/cloudflared
+  chmod 0755 "${MANAGED_CF}.new"
+  mv -f "${MANAGED_CF}.new" "$MANAGED_CF"
+  record_cloudflared_state "managed" "/usr/local/lib/vps-sub-meter/bin/cloudflared"
 }
 
 render_ingress() {
@@ -55,14 +118,18 @@ render_ingress() {
 configure_connector() (
   set -e
   umask 077
-  local force_restart=$1 candidate_token=${2:-} staging config changed=0
-  config=$(/usr/local/bin/vps-sub-meter config show)
+  local force_restart=$1 candidate_token=${2:-} staging config changed=0 cf_bin cf_exec
+  cf_bin=$(resolve_cloudflared)
+  cf_exec="$cf_bin"
+  [[ "$VSM_ROOT" != "/" ]] && cf_exec="${prefix}/${cf_bin#/}"
+
+  config=$("${prefix}/usr/local/bin/vps-sub-meter" --root "$VSM_ROOT" config show)
   staging=$(mktemp -d "$ARGO_DIR/.vsm-argo.XXXXXX")
   trap 'rm -rf -- "$staging"' EXIT
-  render_ingress "$config" /etc/vps-sub-meter/secrets.json >"$staging/ingress.yml"
-  /usr/local/bin/cloudflared tunnel --config "$staging/ingress.yml" ingress validate >/dev/null
+  render_ingress "$config" "${prefix}/etc/vps-sub-meter/secrets.json" >"$staging/ingress.yml"
+  "$cf_exec" tunnel --config "$staging/ingress.yml" ingress validate >/dev/null
 
-  cat >"$staging/unit" <<'EOF'
+  cat >"$staging/unit" <<EOF
 [Unit]
 Description=vps-sub-meter Cloudflare Tunnel (HTTP/2 TCP)
 After=network-online.target vps-sub-meter.service vps-sub-meter-xray.service vps-sub-meter-singbox.service
@@ -70,7 +137,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/cloudflared tunnel --config /etc/cloudflared/vps-sub-meter-argo.yml --no-autoupdate --no-prechecks --protocol http2 --edge-ip-version 4 --metrics 127.0.0.1:20241 run --token-file /etc/cloudflared/vps-sub-meter-argo.token
+ExecStart=${cf_bin} tunnel --config /etc/cloudflared/vps-sub-meter-argo.yml --no-autoupdate --no-prechecks --protocol http2 --edge-ip-version 4 --metrics 127.0.0.1:20241 run --token-file /etc/cloudflared/vps-sub-meter-argo.token
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=35s
@@ -92,23 +159,27 @@ EOF
   fi
   if ! cmp -s "$staging/unit" "$UNIT_FILE"; then
     install -m 0644 "$staging/unit" "$UNIT_FILE"
-    systemctl daemon-reload
+    if [[ "$VSM_ROOT" == "/" ]]; then
+      systemctl daemon-reload
+    fi
     changed=1
   fi
-  if [[ $force_restart == 1 ]]; then
-    systemctl enable "$ARGO_UNIT"
-    systemctl restart "$ARGO_UNIT"
-  elif [[ $changed == 1 ]]; then
-    systemctl try-restart "$ARGO_UNIT"
+  if [[ "$VSM_ROOT" == "/" ]]; then
+    if [[ $force_restart == 1 ]]; then
+      systemctl enable "$ARGO_UNIT"
+      systemctl restart "$ARGO_UNIT"
+    elif [[ $changed == 1 ]]; then
+      systemctl try-restart "$ARGO_UNIT"
+    fi
   fi
 )
 
 check_connector() {
   local config port url route svc ready_json ready_conns local_code public_code err_msg ok=0
   local ws_id ws_listen ws_port host_check
-  config=$(/usr/local/bin/vps-sub-meter config show)
+  config=$("${prefix}/usr/local/bin/vps-sub-meter" --root "$VSM_ROOT" config show)
   port=$(jq -er '.argo.loopback_sub_port' <<<"$config")
-  url=$(/usr/local/bin/vps-sub-meter sub --json | jq -er '.argo.shadowrocket // empty') || true
+  url=$("${prefix}/usr/local/bin/vps-sub-meter" --root "$VSM_ROOT" sub --json | jq -er '.argo.shadowrocket // empty') || true
   if [[ -z $url ]]; then
     echo 'Argo 订阅地址不可用，请确认已启用 Argo 并运行 vsm apply。' >&2
     return 1
@@ -222,7 +293,9 @@ case "$CMD" in
     check_connector
     ;;
   disable)
-    systemctl disable --now "$ARGO_UNIT" 2>/dev/null || true
+    if [[ "$VSM_ROOT" == "/" ]]; then
+      systemctl disable --now "$ARGO_UNIT" 2>/dev/null || true
+    fi
     ;;
   *)
     echo "用法: $0 {setup <token>|setup --token-stdin|setup --reuse-token|refresh [--require-token]|check|disable}" >&2

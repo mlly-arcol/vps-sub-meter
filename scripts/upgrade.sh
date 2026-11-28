@@ -414,11 +414,18 @@ print("\x1f".join(str(x).replace("\x1f", " ") for x in [
       fi
     fi
 
-    if [[ -x /usr/local/bin/xray ]]; then
-      xray_ver=$(/usr/local/bin/xray version 2>/dev/null | awk 'NR==1{print "v" $2}' || echo "已安装")
+    local xray_bin="" sb_bin=""
+    for cand in /usr/local/lib/vps-sub-meter/bin/xray /usr/local/bin/xray; do
+      [[ -x "$cand" ]] && { xray_bin="$cand"; break; }
+    done
+    for cand in /usr/local/lib/vps-sub-meter/bin/sing-box /usr/local/bin/sing-box; do
+      [[ -x "$cand" ]] && { sb_bin="$cand"; break; }
+    done
+    if [[ -n "$xray_bin" ]]; then
+      xray_ver=$("$xray_bin" version 2>/dev/null | awk 'NR==1{print "v" $2}' || echo "已安装")
     fi
-    if [[ -x /usr/local/bin/sing-box ]]; then
-      sb_ver=$(/usr/local/bin/sing-box version 2>/dev/null | awk 'NR==1{print "v" $3}' || echo "已安装")
+    if [[ -n "$sb_bin" ]]; then
+      sb_ver=$("$sb_bin" version 2>/dev/null | awk 'NR==1{print "v" $3}' || echo "已安装")
     fi
     vsm_st=$(check_svc_state vps-sub-meter.service)
     xray_st=$(check_svc_state vps-sub-meter-xray.service)
@@ -607,19 +614,20 @@ if [[ "$FORCE_TEMPLATES" -eq 1 || "$EXISTING_GEN" != "v2" ]]; then
 fi
 bash "$STAGE_DIR/scripts/install.sh" "${INSTALL_FLAGS[@]}"
 
-# 3. Ensure official Xray + sing-box cores (preserve host sysctl; only show status if legacy conf exists)
-bash /usr/local/lib/vps-sub-meter/cores.sh ensure
-if [[ -e /etc/sysctl.d/99-vps-sub-meter.conf ]]; then
-  bash /usr/local/lib/vps-sub-meter/net.sh tune-preview || true
-fi
-
-# 4. Run non-destructive configuration & traffic state migration for legacy versions
+# 3. Migrate legacy config/state first if needed, then ensure ONLY required cores
 if [[ "$EXISTING_GEN" != "v2" ]]; then
   if ! command -v python3 >/dev/null 2>&1; then
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 >/dev/null
   fi
   python3 /usr/local/lib/vps-sub-meter/migrate_legacy.py --root /
   /usr/local/bin/vsm status >/dev/null
+fi
+
+needed_cores=$(/usr/local/bin/vsm plan --json 2>/dev/null | jq -r '[.required_cores[] | select(.enabled and (.name == "xray" or .name == "sing-box")) | .name] | join(",")' 2>/dev/null || echo "xray,sing-box")
+[[ -n "$needed_cores" ]] || needed_cores="none"
+bash /usr/local/lib/vps-sub-meter/cores.sh ensure --cores "$needed_cores"
+if [[ -e /etc/sysctl.d/99-vps-sub-meter.conf ]]; then
+  bash /usr/local/lib/vps-sub-meter/net.sh tune-preview || true
 fi
 
 # 5. Reconcile certificates & cleanly retire Gen 1 / Gen 2 services before `vsm apply`
