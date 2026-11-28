@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use vps_sub_meter::{apply, config::Config, serve, store, traffic};
+use vps_sub_meter::{apply, config::Config, plan, serve, store, traffic};
 
 #[derive(Parser)]
 #[command(
@@ -37,6 +37,15 @@ enum Commands {
     Status {
         #[arg(long)]
         json: bool,
+    },
+    /// 推导并输出脱敏部署计划（所需内核、监听端口、变更工件与服务动作）
+    Plan {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        stdin: bool,
+        #[arg(long)]
+        target_root: Option<PathBuf>,
     },
     /// 打印订阅链接 (加 --qr 输出终端二维码)
     Sub(admin::SubArgs),
@@ -129,6 +138,48 @@ fn run(root: &Path, command: Commands) -> Result<(), String> {
                 rep.xray_restarted,
                 rep.singbox_restarted
             );
+            Ok(())
+        }
+        Commands::Plan {
+            json,
+            stdin,
+            target_root,
+        } => {
+            let cfg = if stdin {
+                admin::read_candidate_config()?
+            } else {
+                Config::load(root).map_err(|e| e.to_string())?
+            };
+            let target = target_root.as_deref().unwrap_or(Path::new("/"));
+            let p = plan::build_plan(root, target, &cfg, root == Path::new("/"))
+                .map_err(|e| e.to_string())?;
+            if json {
+                return admin::print_json(&p);
+            }
+            println!("部署模式: {} (SNI={})", p.mode, p.tls_sni);
+            println!(
+                "需要内核: {}",
+                p.required_cores
+                    .iter()
+                    .filter(|c| c.enabled)
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            println!(
+                "预期常驻进程 ({}): {}",
+                p.expected_resident_processes.len(),
+                p.expected_resident_processes.join(", ")
+            );
+            for l in &p.listeners {
+                let port_disp = l
+                    .end_port
+                    .map_or_else(|| l.port.to_string(), |e| format!("{}-{e}", l.port));
+                println!(
+                    "  监听: {:?} {}:{} ({}, {})",
+                    l.transport, l.bind, port_disp, l.purpose, l.owner
+                );
+            }
             Ok(())
         }
         Commands::Status { json } => {

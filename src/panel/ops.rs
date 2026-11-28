@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use vps_sub_meter::{
     apply,
     config::{Config, ConfigError, LIB_DIR, TrafficConfig, VAR_DIR, is_valid_hostname, pct},
-    qr, render, store, traffic,
+    plan, qr, render, store, traffic,
 };
 
 use crate::admin;
@@ -123,12 +123,16 @@ impl Action {
         let mut output = String::new();
         match self {
             Self::Preview { mut config, ports } => {
+                let base_revision = store::config_revision(root).map_err(|e| e.to_string())?;
                 match ports {
                     Ports::Keep => {}
                     Ports::Defaults => admin::set_default_node_ports(root, &mut config)?,
                     Ports::Random => admin::randomize_node_ports(&mut config, is_live(root))?,
                 }
                 config.validate().map_err(|error| error.to_string())?;
+                let deployment_plan =
+                    plan::build_plan(root, Path::new("/"), &config, is_live(root))
+                        .map_err(|e| e.to_string())?;
                 let mode = if config.is_ip_mode() {
                     "IP / HTTP"
                 } else if config.xray_fronts_443() {
@@ -136,7 +140,13 @@ impl Action {
                 } else {
                     "HTTPS"
                 };
-                return Ok(json!({"config": config, "mode": mode, "tls_sni": config.tls_sni()}));
+                return Ok(json!({
+                    "config": config,
+                    "mode": mode,
+                    "tls_sni": config.tls_sni(),
+                    "base_revision": base_revision,
+                    "plan": deployment_plan,
+                }));
             }
             Self::Config {
                 config,
@@ -150,11 +160,16 @@ impl Action {
             Self::Apply => return applied(apply::apply_all(root)),
             Self::Subscriptions { name } => return subscriptions(root, name.as_deref()),
             Self::TokenAdd { name } => {
-                output = cli(root, &["token", "add", "--", &name])?;
+                admin::token_mutate(root, admin::TokenCmd::Add { name })?;
+                output = "订阅凭据已更新".into();
             }
-            Self::TokenRotate => output = cli(root, &["token", "rotate"])?,
+            Self::TokenRotate => {
+                admin::token_mutate(root, admin::TokenCmd::Rotate)?;
+                output = "订阅凭据已更新".into();
+            }
             Self::TokenRevoke { name } => {
-                output = cli(root, &["token", "revoke", "--", &name])?;
+                admin::token_mutate(root, admin::TokenCmd::Revoke { name })?;
+                output = "订阅凭据已更新".into();
             }
             Self::KeysRotate => return applied(apply::rotate_node_keys(root)),
             Self::TrafficConfigure {
@@ -203,7 +218,14 @@ impl Action {
                 );
                 return Ok(json!({"message": summary, "summary": summary}));
             }
-            Self::TrafficCheckpoint => output = cli(root, &["traffic", "checkpoint"])?,
+            Self::TrafficCheckpoint => {
+                let snap = traffic::checkpoint_current(root).map_err(|e| e.to_string())?;
+                output = format!(
+                    "已保存流量账本: 上传 {}, 下载 {}",
+                    traffic::format_iec(snap.upload_bytes),
+                    traffic::format_iec(snap.download_bytes)
+                );
+            }
             Self::DetectNetwork => return detect_network(root),
             Self::CoreVersions => {
                 return Ok(json!({
@@ -425,16 +447,12 @@ pub fn state(root: &Path) -> Result<Value, String> {
 }
 
 pub fn tokens(root: &Path) -> Result<Value, String> {
-    serde_json::from_str(&cli(root, &["token", "list", "--json"])?)
-        .map_err(|error| error.to_string())
+    admin::token_list_entries(root)
 }
 
 fn subscriptions(root: &Path, name: Option<&str>) -> Result<Value, String> {
     let config = load_config(root)?;
-    let mut args = vec!["sub", "--json"];
-    let name_arg = name.map(|name| format!("--token-name={name}"));
-    args.extend(name_arg.as_deref());
-    let links: Value = serde_json::from_str(&cli(root, &args)?).map_err(|e| e.to_string())?;
+    let links = admin::subscription_links_data(root, name)?;
     let codes = |part: &str, profile: &str| -> Result<Value, String> {
         if links[part].is_null() {
             return Ok(Value::Null);
@@ -795,13 +813,6 @@ fn version(root: &Path, binary: &str) -> Option<String> {
     capture(&mut command, None, 4096)
         .ok()
         .and_then(|output| output.lines().next().map(str::to_owned))
-}
-
-fn cli(root: &Path, args: &[&str]) -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut command = Command::new(exe);
-    command.arg("--root").arg(root).args(args);
-    capture(&mut command, None, 256 * 1024)
 }
 
 fn script(

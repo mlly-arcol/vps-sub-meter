@@ -182,6 +182,8 @@ fn panel_auth_preview_apply_and_concurrent_edit_protection() {
         200,
     );
     assert_eq!(preview["tls_sni"], "sub.example.com");
+    assert_eq!(preview["base_revision"], "");
+    assert!(preview["plan"]["listeners"].is_array());
     assert!(!Config::path(root).exists());
     let initial = panel.job(json!({
         "action": "config", "change": "deploy", "config": preview["config"], "revision": "",

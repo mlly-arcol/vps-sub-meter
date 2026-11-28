@@ -1244,6 +1244,8 @@ initialize() {
     pause_if_interactive
     return 1
   fi
+  local base_rev=''
+  base_rev=$(jq -r '.base_revision // ""' <<<"$candidate") || return 1
   mode=$(jq -r '.mode' <<<"$candidate") || return 1
   sni=$(jq -r '.tls_sni' <<<"$candidate") || return 1
   if [[ $mode != ip ]]; then
@@ -1252,7 +1254,8 @@ initialize() {
   fi
   menu_section '部署预览'
   jq -r '"部署模式：\(.mode)  网卡：\(.config.interface)  月额度：\(.config.traffic.monthly_gb) GiB  重置日：\(.config.traffic.reset_day)",
-    (.config.nodes[] | "  \(.name): \(.port)")' <<<"$candidate" || return 1
+    (.config.nodes[] | "  \(.name): \(.port)"),
+    (if .plan then "  需要内核：\([.plan.required_cores[] | select(.enabled) | .name] | join(", "))  预期常驻进程：\(.plan.expected_resident_processes | length) 个" else empty end)' <<<"$candidate" || return 1
   if [[ $mode == ip ]]; then
     printf '警告：未配置域名，订阅使用明文 HTTP。请通过可信渠道导入带证书指纹的客户端配置，或绑定域名启用 HTTPS。\n' >&2
   else
@@ -1277,10 +1280,7 @@ initialize() {
     fi
   fi
   if ((rc == 0)); then
-    jq -c '.config' <<<"$candidate" | vsm config write "${replace[@]}" || rc=$?
-  fi
-  if ((rc == 0)); then
-    vsm apply || rc=$?
+    jq -c '.config' <<<"$candidate" | vsm config apply --if-revision "$base_rev" || rc=$?
   fi
   pause_if_interactive
   return "$rc"
@@ -1317,8 +1317,10 @@ manage_ports() {
     pause_if_interactive
     return 0
   fi
+  local base_rev=''
+  base_rev=$(jq -r '.base_revision // ""' <<<"$candidate") || return 1
   confirm '确认应用节点端口并更新订阅' 2 || return 0
-  jq -c '.config' <<<"$candidate" | vsm config apply || rc=$?
+  jq -c '.config' <<<"$candidate" | vsm config apply --if-revision "$base_rev" || rc=$?
   pause_if_interactive
   return "$rc"
 }
@@ -1819,6 +1821,8 @@ manage_domain() {
         pause_if_interactive
         return 1
       fi
+      local base_rev=''
+      base_rev=$(jq -r '.base_revision // ""' <<<"$candidate") || return 1
       mode=$(jq -r '.mode' <<<"$candidate") || return 1
       sni=$(jq -r '.tls_sni' <<<"$candidate") || return 1
       acme_port=$(jq -r '.config.server.acme_port' <<<"$candidate") || return 1
@@ -1830,10 +1834,7 @@ manage_domain() {
         "$script_dir/cert.sh" issue "$sni" "$email" || rc=$?
       fi
       if ((rc == 0)); then
-        jq -c '.config' <<<"$candidate" | vsm config write --replace || rc=$?
-      fi
-      if ((rc == 0)); then
-        vsm apply || rc=$?
+        jq -c '.config' <<<"$candidate" | vsm config apply --if-revision "$base_rev" || rc=$?
       fi
       pause_if_interactive
       return "$rc"

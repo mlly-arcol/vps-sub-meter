@@ -9,7 +9,7 @@ use serde_json::json;
 use vps_sub_meter::{
     apply,
     config::{Config, ConfigError, VAR_DIR, check_node_port, pct},
-    qr,
+    plan, qr,
     secrets::{Secrets, SubscriptionToken, random_urlsafe},
     store,
     traffic::TrafficSnapshot,
@@ -60,7 +60,10 @@ pub enum ConfigCmd {
         replace: bool,
     },
     /// 从标准输入读取候选配置，校验并应用，失败时恢复原配置
-    Apply,
+    Apply {
+        #[arg(long)]
+        if_revision: Option<String>,
+    },
 }
 
 #[derive(Args)]
@@ -168,6 +171,7 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
             print_json(&config)
         }
         ConfigCmd::Prepare(args) => {
+            let base_revision = store::config_revision(root).map_err(|e| e.to_string())?;
             let (mut config, fresh) = match Config::load(root) {
                 Ok(config) => (config, false),
                 Err(ConfigError::Missing(_)) => (
@@ -196,6 +200,9 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
                 *node.port(&mut config) = port;
             }
             config.validate().map_err(|e| e.to_string())?;
+            let deployment_plan =
+                plan::build_plan(root, Path::new("/"), &config, root == Path::new("/"))
+                    .map_err(|e| e.to_string())?;
             let mode = if config.is_ip_mode() {
                 "ip"
             } else if config.xray_fronts_443() {
@@ -203,7 +210,13 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
             } else {
                 "https"
             };
-            print_json(&json!({"config": config, "mode": mode, "tls_sni": config.tls_sni()}))
+            print_json(&json!({
+                "config": config,
+                "mode": mode,
+                "tls_sni": config.tls_sni(),
+                "base_revision": base_revision,
+                "plan": deployment_plan,
+            }))
         }
         ConfigCmd::Write { replace } => {
             let config = read_candidate_config()?;
@@ -218,16 +231,17 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
             }
             config.save(root).map_err(|e| e.to_string())
         }
-        ConfigCmd::Apply => {
+        ConfigCmd::Apply { if_revision } => {
             let config = read_candidate_config()?;
-            let report = apply::apply_candidate(root, config).map_err(|e| e.to_string())?;
+            let report = apply::apply_candidate_at_revision(root, config, if_revision.as_deref())
+                .map_err(|e| e.to_string())?;
             println!("已应用并发布批次 {}", report.generation_id);
             Ok(())
         }
     }
 }
 
-fn read_candidate_config() -> Result<Config, String> {
+pub fn read_candidate_config() -> Result<Config, String> {
     serde_json::from_reader(io::stdin().lock()).map_err(|e| format!("配置 JSON 无效: {e}"))
 }
 
@@ -308,6 +322,92 @@ pub fn randomize_node_ports(cfg: &mut Config, probe_local_ports: bool) -> Result
         *port = pick_random(&mut reserved, udp)?;
     }
     Ok(())
+}
+
+pub fn subscription_links_data(
+    root: &Path,
+    token_name: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let config = Config::load(root).map_err(|e| e.to_string())?;
+    let secrets = Secrets::load_or_default(root).map_err(|e| e.to_string())?;
+    let generation = store::current_generation(root).ok().flatten();
+    let direct_has_singbox = generation.as_ref().map_or_else(
+        || {
+            config.nodes.anytls_tcp.enabled
+                || config.nodes.hysteria2_hop.enabled
+                || config.nodes.tuic_bbr.enabled
+        },
+        |meta| !meta.singbox_nodes.is_empty(),
+    );
+    let argo_has_singbox = generation.as_ref().map_or_else(
+        || config.argo.enabled && !config.argo.ws_inbounds.is_empty(),
+        |meta| meta.argo_files.iter().any(|f| f == "sing-box.json"),
+    );
+    let token = match token_name {
+        Some(name) => &secrets.tokens[token_index(&secrets.tokens, name)?].token,
+        None => secrets.primary_token().ok_or("尚未生成订阅凭据")?,
+    };
+    let direct_base = config.subscription_base_url(token);
+    let argo = config
+        .argo
+        .enabled
+        .then(|| subscription_links(&config.argo_subscription_base_url(token), argo_has_singbox));
+    Ok(json!({
+        "direct": subscription_links(&direct_base, direct_has_singbox),
+        "argo": argo,
+    }))
+}
+
+pub fn token_list_entries(root: &Path) -> Result<serde_json::Value, String> {
+    let secrets = Secrets::load_or_default(root).map_err(|e| e.to_string())?;
+    let entries: Vec<_> = secrets
+        .tokens
+        .iter()
+        .enumerate()
+        .map(|(index, token)| TokenSummary {
+            name: &token.name,
+            created_at: token.created_at,
+            masked: mask_token(&token.token),
+            default: index == 0,
+        })
+        .collect();
+    serde_json::to_value(entries).map_err(|e| e.to_string())
+}
+
+pub fn token_mutate(root: &Path, command: TokenCmd) -> Result<(), String> {
+    apply::update_tokens(root, |tokens| {
+        match command {
+            TokenCmd::Add { name } => {
+                let name = name.trim();
+                if name.is_empty() || name.chars().any(char::is_control) {
+                    return Err("凭据名称无效".into());
+                }
+                if tokens.iter().any(|token| token.name == name) {
+                    return Err("凭据名称已存在".into());
+                }
+                tokens.push(SubscriptionToken {
+                    name: name.to_owned(),
+                    token: random_urlsafe(32).map_err(|e| e.to_string())?,
+                    created_at: chrono::Utc::now().timestamp(),
+                });
+            }
+            TokenCmd::Rotate => {
+                let first = tokens.first_mut().ok_or("尚未生成默认凭据")?;
+                first.token = random_urlsafe(32).map_err(|e| e.to_string())?;
+                first.created_at = chrono::Utc::now().timestamp();
+            }
+            TokenCmd::Revoke { name } => {
+                let index = token_index(tokens, &name)?;
+                if tokens.len() == 1 {
+                    return Err("不能吊销最后一个凭据，请使用轮换功能".into());
+                }
+                tokens.remove(index);
+            }
+            TokenCmd::List { .. } => unreachable!(),
+        }
+        Ok(())
+    })
+    .map_err(|e| e.to_string())
 }
 
 pub fn sub(root: &Path, args: SubArgs) -> Result<(), String> {
@@ -402,61 +502,19 @@ fn subscription_links(base: &str, has_singbox: bool) -> serde_json::Value {
 
 pub fn token(root: &Path, command: TokenCmd) -> Result<(), String> {
     if let TokenCmd::List { json } = command {
-        let secrets = Secrets::load_or_default(root).map_err(|e| e.to_string())?;
-        let entries: Vec<_> = secrets
-            .tokens
-            .iter()
-            .enumerate()
-            .map(|(index, token)| TokenSummary {
-                name: &token.name,
-                created_at: token.created_at,
-                masked: mask_token(&token.token),
-                default: index == 0,
-            })
-            .collect();
+        let entries = token_list_entries(root)?;
         if json {
             return print_json(&entries);
         }
-        for entry in entries {
-            let suffix = if entry.default { "（默认）" } else { "" };
-            println!("{} {}{suffix}", entry.name, entry.masked);
+        let secrets = Secrets::load_or_default(root).map_err(|e| e.to_string())?;
+        for (index, token) in secrets.tokens.iter().enumerate() {
+            let suffix = if index == 0 { "（默认）" } else { "" };
+            println!("{} {}{suffix}", token.name, mask_token(&token.token));
         }
         return Ok(());
     }
 
-    apply::update_tokens(root, |tokens| {
-        match command {
-            TokenCmd::Add { name } => {
-                let name = name.trim();
-                if name.is_empty() || name.chars().any(char::is_control) {
-                    return Err("凭据名称无效".into());
-                }
-                if tokens.iter().any(|token| token.name == name) {
-                    return Err("凭据名称已存在".into());
-                }
-                tokens.push(SubscriptionToken {
-                    name: name.to_owned(),
-                    token: random_urlsafe(32).map_err(|e| e.to_string())?,
-                    created_at: chrono::Utc::now().timestamp(),
-                });
-            }
-            TokenCmd::Rotate => {
-                let first = tokens.first_mut().ok_or("尚未生成默认凭据")?;
-                first.token = random_urlsafe(32).map_err(|e| e.to_string())?;
-                first.created_at = chrono::Utc::now().timestamp();
-            }
-            TokenCmd::Revoke { name } => {
-                let index = token_index(tokens, &name)?;
-                if tokens.len() == 1 {
-                    return Err("不能吊销最后一个凭据，请使用轮换功能".into());
-                }
-                tokens.remove(index);
-            }
-            TokenCmd::List { .. } => unreachable!(),
-        }
-        Ok(())
-    })
-    .map_err(|e| e.to_string())?;
+    token_mutate(root, command)?;
     println!("订阅凭据已更新");
     Ok(())
 }

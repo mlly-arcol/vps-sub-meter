@@ -4,7 +4,7 @@
 
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
@@ -29,6 +29,25 @@ pub enum ConfigError {
     Defaults(PathBuf, String),
     #[error("配置校验失败: {0}")]
     Invalid(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    Tcp,
+    Udp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListenerSpec {
+    pub transport: Transport,
+    pub bind: String,
+    pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_port: Option<u16>,
+    pub purpose: String,
+    pub owner: String,
+    pub sni_shared: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,12 +350,182 @@ impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.validate_base()?;
         self.validate_traffic()?;
+        self.validate_server_fields()?;
+        self.validate_node_fields()?;
+        self.validate_argo_fields()?;
+        self.validate_listeners()
+    }
 
-        let mut tcp_ports = BTreeSet::new();
-        let mut udp_ports = BTreeSet::new();
-        self.validate_server_ports(&mut tcp_ports)?;
-        self.validate_nodes(&mut tcp_ports, &mut udp_ports)?;
-        self.validate_argo(&mut tcp_ports)
+    /// Returns all active TCP/UDP listeners and port-hop ranges required by this config.
+    pub fn enabled_listeners(&self) -> Result<Vec<ListenerSpec>, ConfigError> {
+        let mut out = Vec::new();
+        if self.is_ip_mode() {
+            out.push(ListenerSpec {
+                transport: Transport::Tcp,
+                bind: "0.0.0.0".into(),
+                port: self.server.http_fallback_port,
+                end_port: None,
+                purpose: "http-fallback".into(),
+                owner: "vsm-serve".into(),
+                sni_shared: false,
+            });
+        } else {
+            out.push(ListenerSpec {
+                transport: Transport::Tcp,
+                bind: "0.0.0.0".into(),
+                port: self.server.acme_port,
+                end_port: None,
+                purpose: "acme-http01".into(),
+                owner: "vsm-serve".into(),
+                sni_shared: false,
+            });
+            if self.xray_fronts_443() {
+                out.push(ListenerSpec {
+                    transport: Transport::Tcp,
+                    bind: "0.0.0.0".into(),
+                    port: self.server.https_port,
+                    end_port: None,
+                    purpose: "sni-demux-443".into(),
+                    owner: "xray".into(),
+                    sni_shared: true,
+                });
+                out.push(ListenerSpec {
+                    transport: Transport::Tcp,
+                    bind: "127.0.0.1".into(),
+                    port: self.server.loopback_https_port,
+                    end_port: None,
+                    purpose: "https-loopback".into(),
+                    owner: "vsm-serve".into(),
+                    sni_shared: false,
+                });
+            } else {
+                out.push(ListenerSpec {
+                    transport: Transport::Tcp,
+                    bind: "0.0.0.0".into(),
+                    port: self.server.https_port,
+                    end_port: None,
+                    purpose: "https".into(),
+                    owner: "vsm-serve".into(),
+                    sni_shared: false,
+                });
+            }
+        }
+        if let Some(extra) = self.server.extra_https_port {
+            out.push(ListenerSpec {
+                transport: Transport::Tcp,
+                bind: "0.0.0.0".into(),
+                port: extra,
+                end_port: None,
+                purpose: "extra-https".into(),
+                owner: "vsm-serve".into(),
+                sni_shared: false,
+            });
+        }
+        if self.nodes.vless_reality_pqc.enabled {
+            if self.xray_fronts_443() {
+                out.push(ListenerSpec {
+                    transport: Transport::Tcp,
+                    bind: "127.0.0.1".into(),
+                    port: self.nodes.vless_reality_pqc.loopback_port,
+                    end_port: None,
+                    purpose: "vless-reality-pqc-loopback".into(),
+                    owner: "xray".into(),
+                    sni_shared: false,
+                });
+            } else {
+                out.push(ListenerSpec {
+                    transport: Transport::Tcp,
+                    bind: "0.0.0.0".into(),
+                    port: self.nodes.vless_reality_pqc.port,
+                    end_port: None,
+                    purpose: "vless-reality-pqc".into(),
+                    owner: "xray".into(),
+                    sni_shared: false,
+                });
+            }
+        }
+        if self.nodes.vless_xhttp_pqc.enabled {
+            out.push(ListenerSpec {
+                transport: Transport::Tcp,
+                bind: "0.0.0.0".into(),
+                port: self.nodes.vless_xhttp_pqc.port,
+                end_port: None,
+                purpose: "vless-xhttp-pqc".into(),
+                owner: "xray".into(),
+                sni_shared: false,
+            });
+        }
+        if self.nodes.anytls_tcp.enabled {
+            out.push(ListenerSpec {
+                transport: Transport::Tcp,
+                bind: "0.0.0.0".into(),
+                port: self.nodes.anytls_tcp.port,
+                end_port: None,
+                purpose: "anytls-tcp".into(),
+                owner: "sing-box".into(),
+                sni_shared: false,
+            });
+        }
+        if self.nodes.hysteria2_hop.enabled {
+            out.push(ListenerSpec {
+                transport: Transport::Udp,
+                bind: "0.0.0.0".into(),
+                port: self.nodes.hysteria2_hop.port,
+                end_port: None,
+                purpose: "hysteria2-hop".into(),
+                owner: "sing-box".into(),
+                sni_shared: false,
+            });
+            if let Some((start, end)) = self.parse_hop_range()? {
+                out.push(ListenerSpec {
+                    transport: Transport::Udp,
+                    bind: "0.0.0.0".into(),
+                    port: start,
+                    end_port: Some(end),
+                    purpose: "hysteria2-hop-range".into(),
+                    owner: "nftables".into(),
+                    sni_shared: false,
+                });
+            }
+        }
+        if self.nodes.tuic_bbr.enabled {
+            out.push(ListenerSpec {
+                transport: Transport::Udp,
+                bind: "0.0.0.0".into(),
+                port: self.nodes.tuic_bbr.port,
+                end_port: None,
+                purpose: "tuic-bbr".into(),
+                owner: "sing-box".into(),
+                sni_shared: false,
+            });
+        }
+        if self.argo.enabled {
+            out.push(ListenerSpec {
+                transport: Transport::Tcp,
+                bind: "127.0.0.1".into(),
+                port: self.argo.loopback_sub_port,
+                end_port: None,
+                purpose: "argo-sub-loopback".into(),
+                owner: "vsm-serve".into(),
+                sni_shared: false,
+            });
+            for ws in &self.argo.ws_inbounds {
+                out.push(ListenerSpec {
+                    transport: Transport::Tcp,
+                    bind: ws.listen.clone(),
+                    port: ws.port,
+                    end_port: None,
+                    purpose: format!("argo-ws-{}", ws.id),
+                    owner: match ws.engine {
+                        EngineKind::Xray => "xray",
+                        EngineKind::SingBox => "sing-box",
+                    }
+                    .into(),
+                    sni_shared: false,
+                });
+            }
+        }
+        Ok(out)
     }
 
     fn validate_base(&self) -> Result<(), ConfigError> {
@@ -379,10 +568,9 @@ impl Config {
         Ok(())
     }
 
-    fn validate_server_ports(&self, tcp_ports: &mut BTreeSet<u16>) -> Result<(), ConfigError> {
+    fn validate_server_fields(&self) -> Result<(), ConfigError> {
         if self.is_ip_mode() {
             check_node_port(self.server.http_fallback_port)?;
-            tcp_ports.insert(self.server.http_fallback_port);
             return Ok(());
         }
         if self.server.acme_port == 0 || self.server.https_port == 0 {
@@ -390,29 +578,16 @@ impl Config {
                 "acme_port / https_port 不能为 0".into(),
             ));
         }
-        tcp_ports.insert(self.server.acme_port);
-        if !self.xray_fronts_443() {
-            tcp_ports.insert(self.server.https_port);
-        } else {
+        if self.xray_fronts_443() {
             check_high_port(self.server.loopback_https_port)?;
-            tcp_ports.insert(self.server.loopback_https_port);
         }
         if let Some(extra) = self.server.extra_https_port {
             check_node_port(extra)?;
-            if !tcp_ports.insert(extra) {
-                return Err(ConfigError::Invalid(
-                    "extra_https_port 与其他 TCP 端口冲突".into(),
-                ));
-            }
         }
         Ok(())
     }
 
-    fn validate_nodes(
-        &self,
-        tcp_ports: &mut BTreeSet<u16>,
-        udp_ports: &mut BTreeSet<u16>,
-    ) -> Result<(), ConfigError> {
+    fn validate_node_fields(&self) -> Result<(), ConfigError> {
         let enabled_count = [
             self.nodes.vless_reality_pqc.enabled,
             self.nodes.vless_xhttp_pqc.enabled,
@@ -457,82 +632,36 @@ impl Config {
             }
             if self.xray_fronts_443() {
                 check_high_port(n.loopback_port)?;
-                if !tcp_ports.insert(n.port) || !tcp_ports.insert(n.loopback_port) {
-                    return Err(ConfigError::Invalid("Reality 443/loopback 端口冲突".into()));
-                }
-            } else if !tcp_ports.insert(n.port) {
-                return Err(ConfigError::Invalid("vless_reality_pqc 端口冲突".into()));
             }
         }
 
-        for (enabled, name, port, label) in [
-            (
-                self.nodes.vless_xhttp_pqc.enabled,
-                &self.nodes.vless_xhttp_pqc.name,
-                self.nodes.vless_xhttp_pqc.port,
-                "vless_xhttp_pqc",
-            ),
-            (
-                self.nodes.anytls_tcp.enabled,
-                &self.nodes.anytls_tcp.name,
-                self.nodes.anytls_tcp.port,
-                "anytls_tcp",
-            ),
-        ] {
-            if enabled {
-                push_name(name)?;
-                check_node_port(port)?;
-                if !tcp_ports.insert(port) {
-                    return Err(ConfigError::Invalid(format!("{label} 端口冲突")));
-                }
-            }
+        if self.nodes.vless_xhttp_pqc.enabled {
+            push_name(&self.nodes.vless_xhttp_pqc.name)?;
+            check_node_port(self.nodes.vless_xhttp_pqc.port)?;
         }
-
+        if self.nodes.anytls_tcp.enabled {
+            push_name(&self.nodes.anytls_tcp.name)?;
+            check_node_port(self.nodes.anytls_tcp.port)?;
+        }
         if self.nodes.hysteria2_hop.enabled {
             let n = &self.nodes.hysteria2_hop;
             push_name(&n.name)?;
             check_node_port(n.port)?;
-            if !udp_ports.insert(n.port) {
-                return Err(ConfigError::Invalid("hysteria2_hop UDP 端口冲突".into()));
-            }
             if !(5..=3600).contains(&n.hop_interval_sec) {
                 return Err(ConfigError::Invalid(
                     "hop_interval_sec 须在 5..=3600".into(),
                 ));
             }
-            if let Some((start, end)) = self.parse_hop_range()?
-                && udp_ports
-                    .iter()
-                    .filter(|p| **p != n.port)
-                    .chain(tcp_ports.iter())
-                    .any(|p| (start..=end).contains(p))
-            {
-                return Err(ConfigError::Invalid(
-                    "Hy2 跳跃范围与其他服务端口重叠".into(),
-                ));
-            }
+            let _ = self.parse_hop_range()?;
         }
-
         if self.nodes.tuic_bbr.enabled {
-            let n = &self.nodes.tuic_bbr;
-            push_name(&n.name)?;
-            check_node_port(n.port)?;
-            if !udp_ports.insert(n.port) {
-                return Err(ConfigError::Invalid("tuic_bbr UDP 端口冲突".into()));
-            }
-            if let Some((start, end)) = self.parse_hop_range()?
-                && (start..=end).contains(&n.port)
-            {
-                return Err(ConfigError::Invalid(
-                    "tuic_bbr 端口落入 Hy2 跳跃范围".into(),
-                ));
-            }
+            push_name(&self.nodes.tuic_bbr.name)?;
+            check_node_port(self.nodes.tuic_bbr.port)?;
         }
-
         Ok(())
     }
 
-    fn validate_argo(&self, tcp_ports: &mut BTreeSet<u16>) -> Result<(), ConfigError> {
+    fn validate_argo_fields(&self) -> Result<(), ConfigError> {
         if let Some(ips) = &self.argo.preferred_ips {
             if ips.len() > MAX_ARGO_PREFERRED_IPS {
                 return Err(ConfigError::Invalid(format!(
@@ -562,11 +691,6 @@ impl Config {
             ));
         }
         check_high_port(self.argo.loopback_sub_port)?;
-        if !tcp_ports.insert(self.argo.loopback_sub_port) {
-            return Err(ConfigError::Invalid(
-                "argo.loopback_sub_port 端口冲突".into(),
-            ));
-        }
         if self.argo.ws_inbounds.is_empty() {
             return Err(ConfigError::Invalid(
                 "启用 Argo 时至少需要一条 ws_inbounds".into(),
@@ -590,11 +714,47 @@ impl Config {
             if ws.listen.parse::<IpAddr>().is_err() {
                 return Err(ConfigError::Invalid("Argo WS listen 地址无效".into()));
             }
-            if !tcp_ports.insert(ws.port) {
+        }
+        Ok(())
+    }
+
+    fn validate_listeners(&self) -> Result<(), ConfigError> {
+        let listeners = self.enabled_listeners()?;
+        let mut tcp_ports: BTreeMap<u16, String> = BTreeMap::new();
+        let mut udp_ports: BTreeMap<u16, String> = BTreeMap::new();
+        let mut hop_ranges: Vec<(u16, u16)> = Vec::new();
+
+        for l in &listeners {
+            if let Some(end) = l.end_port {
+                hop_ranges.push((l.port, end));
+                continue;
+            }
+            let table = match l.transport {
+                Transport::Tcp => &mut tcp_ports,
+                Transport::Udp => &mut udp_ports,
+            };
+            if let Some(prev) = table.insert(l.port, l.purpose.clone()) {
                 return Err(ConfigError::Invalid(format!(
-                    "Argo WS 端口 {} 冲突",
-                    ws.port
+                    "{:?} 端口 {} 冲突：{} 与 {}",
+                    l.transport, l.port, prev, l.purpose
                 )));
+            }
+        }
+
+        for (start, end) in hop_ranges {
+            for (port, purpose) in &udp_ports {
+                if purpose != "hysteria2-hop" && (start..=end).contains(port) {
+                    return Err(ConfigError::Invalid(format!(
+                        "{purpose} UDP 端口 {port} 落入 Hy2 跳跃范围 {start}-{end}"
+                    )));
+                }
+            }
+            for (port, purpose) in &tcp_ports {
+                if (start..=end).contains(port) {
+                    return Err(ConfigError::Invalid(format!(
+                        "Hy2 跳跃范围 {start}-{end} 与 {purpose} TCP 端口 {port} 重叠"
+                    )));
+                }
             }
         }
         Ok(())
@@ -793,5 +953,30 @@ mod tests {
             ..crate::config::test_defaults()
         };
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_acme_and_https_port_collision_and_allows_tuic_in_disabled_hy2_range() {
+        // P2 bugfix 1: ACME port colliding with HTTPS port must be rejected even when REALITY uses a separate port.
+        let mut same_acme_https = Config {
+            domain: "sub.example.com".into(),
+            public_ip: "203.0.113.10".into(),
+            ..crate::config::test_defaults()
+        };
+        same_acme_https.nodes.vless_reality_pqc.port = 24443;
+        same_acme_https.server.acme_port = 8443;
+        same_acme_https.server.https_port = 8443;
+        assert!(same_acme_https.validate().is_err());
+
+        // P2 bugfix 2: Disabled Hy2 must NOT block TUIC from using a port inside the stale hop_range.
+        let mut disabled_hy2 = Config {
+            domain: "sub.example.com".into(),
+            public_ip: "203.0.113.10".into(),
+            ..crate::config::test_defaults()
+        };
+        disabled_hy2.nodes.hysteria2_hop.enabled = false;
+        disabled_hy2.nodes.hysteria2_hop.hop_range = Some("30000-35000".into());
+        disabled_hy2.nodes.tuic_bbr.port = 32001;
+        assert!(disabled_hy2.validate().is_ok());
     }
 }

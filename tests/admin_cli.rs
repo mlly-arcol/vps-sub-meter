@@ -1018,3 +1018,47 @@ fn status_reports_matching_cert_renewal_failure_and_ignores_mismatch_or_ip_mode(
     assert!(ip_json["cert_renewal"].is_null());
     assert!(!sandbox.ok(&["status"], None).contains("证书续期告警:"));
 }
+
+#[test]
+fn config_apply_enforces_base_revision_for_initial_and_concurrent_edits() {
+    let sandbox = Sandbox::new();
+    let mut prep = sandbox.prepare(&["--ports", "keep"]);
+    assert_eq!(prep["base_revision"], "");
+    assert!(prep["plan"]["required_cores"].is_array());
+    prep["config"]["nodes"]["vless_reality_pqc"]["enabled"] = json!(false);
+    prep["config"]["nodes"]["vless_xhttp_pqc"]["enabled"] = json!(false);
+
+    // Invalid candidate fails without creating config.toml or current.json
+    let mut bad = prep["config"].clone();
+    bad["server"]["acme_port"] = json!(8443);
+    bad["server"]["https_port"] = json!(8443);
+    let err = sandbox.cli(&["config", "apply", "--if-revision", ""], Some(&bad));
+    assert!(!err.status.success());
+    assert!(!sandbox.root().join(CONFIG_REL).exists());
+    assert!(!sandbox.root().join(CURRENT_REL).exists());
+
+    // First writer with base_revision="" succeeds
+    sandbox.ok(
+        &["config", "apply", "--if-revision", ""],
+        Some(&prep["config"]),
+    );
+    let first_gen = fs::read_to_string(sandbox.root().join(CURRENT_REL)).unwrap();
+
+    // Second concurrent writer still holding base_revision="" must fail with conflict and keep first writer's state
+    let mut second = prep["config"].clone();
+    second["nodes"]["anytls_tcp"]["port"] = json!(24443);
+    let conflict = sandbox.cli(&["config", "apply", "--if-revision", ""], Some(&second));
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("已修改"));
+    assert_eq!(
+        fs::read_to_string(sandbox.root().join(CURRENT_REL)).unwrap(),
+        first_gen
+    );
+
+    // Fresh prepare returns non-empty base_revision and vsm plan --json works
+    let next_prep = sandbox.prepare(&["--ports", "keep"]);
+    let rev = next_prep["base_revision"].as_str().unwrap();
+    assert!(!rev.is_empty());
+    let plan_out = sandbox.json(&["plan", "--json"]);
+    assert_eq!(plan_out["base_revision"], rev);
+}

@@ -45,10 +45,14 @@ pub struct CertPaths {
 }
 
 pub fn cert_paths(root: &Path, config: &Config) -> CertPaths {
-    let base = if root == Path::new("/") {
+    cert_paths_for_target(root, config)
+}
+
+pub fn cert_paths_for_target(target_root: &Path, config: &Config) -> CertPaths {
+    let base = if target_root == Path::new("/") {
         PathBuf::from("/var/lib/vps-sub-meter/certificates")
     } else {
-        root.join("var/lib/vps-sub-meter/certificates")
+        target_root.join("var/lib/vps-sub-meter/certificates")
     };
     let dir = base.join(config.tls_sni());
     CertPaths {
@@ -62,13 +66,22 @@ pub fn compile_all(
     config: &Config,
     secrets: &Secrets,
 ) -> Result<CompiledDeployment, CompileError> {
+    compile_all_for_target(root, root, config, secrets)
+}
+
+pub fn compile_all_for_target(
+    source_root: &Path,
+    target_root: &Path,
+    config: &Config,
+    secrets: &Secrets,
+) -> Result<CompiledDeployment, CompileError> {
     config.validate()?;
-    let certs = cert_paths(root, config);
+    let certs = cert_paths_for_target(target_root, config);
     let xray_server = server::compile_xray_server(config, secrets, &certs)?;
     let singbox_server = server::compile_singbox_server(config, secrets, &certs)?;
-    let clients = client::compile_direct_clients(root, config, secrets)?;
+    let clients = client::compile_direct_clients(source_root, config, secrets)?;
     let argo_clients = if config.argo.enabled {
-        Some(client::compile_argo_clients(root, config, secrets)?)
+        Some(client::compile_argo_clients(source_root, config, secrets)?)
     } else {
         None
     };
