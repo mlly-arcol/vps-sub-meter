@@ -1482,12 +1482,19 @@ mod tests {
             ..crate::config::test_defaults()
         };
         cfg.server.http_fallback_port = occupied_port;
+        cfg.nodes.hysteria2_hop.enabled = false;
         cfg.save(root).unwrap();
 
         let result = tokio::time::timeout(Duration::from_secs(2), run_server(root.to_path_buf()))
             .await
             .expect("run_server must not block on operation lock before binding");
-        assert!(result.is_err());
+        let error = result.expect_err("serve must reject the occupied HTTP listener");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::AddrInUse),
+        );
         assert!(!root.join(SERVE_READY_REL).exists());
     }
 }

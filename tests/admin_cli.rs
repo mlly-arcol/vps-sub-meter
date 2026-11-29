@@ -1185,6 +1185,8 @@ fn external_certificate_serves_https_and_reloads_while_acme_port_is_occupied() {
     let mut candidate = sandbox.prepare(&[
         "--preset",
         "singbox-only",
+        "--disable-node",
+        "hysteria2_hop",
         "--cert-mode",
         "external",
         "--ports",
