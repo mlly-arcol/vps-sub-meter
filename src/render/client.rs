@@ -4,11 +4,12 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rustls::server::ParsedCertificate;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 pub use crate::config::is_public_ipv4;
-use crate::config::{Config, MAX_ARGO_PREFERRED_IPS, WsProtocol, format_url_host, pct};
+use crate::config::{Config, WsProtocol, format_url_host, pct};
 use crate::secrets::Secrets;
 use crate::store;
 
@@ -52,23 +53,18 @@ pub fn load_argo_preferred_ips(root: &Path, config: &Config) -> Vec<String> {
     let Ok(text) = store::read_to_string_no_follow(&path) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let token = line.split('#').next().unwrap_or("").trim();
-        if token.is_empty() {
-            continue;
-        }
-        if let Ok(ip) = token.parse::<Ipv4Addr>()
-            && is_public_ipv4(ip)
-            && !out.contains(&ip.to_string())
-        {
-            out.push(ip.to_string());
-            if out.len() >= MAX_ARGO_PREFERRED_IPS {
-                break;
-            }
-        }
-    }
-    out
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let mut seen = HashSet::new();
+    text.lines()
+        .map(|line| {
+            line.split_once('#')
+                .map_or(line, |(addresses, _)| addresses)
+        })
+        .flat_map(|line| line.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，')))
+        .filter_map(|token| token.parse::<Ipv4Addr>().ok())
+        .filter(|&ip| is_public_ipv4(ip) && seen.insert(ip))
+        .map(|ip| ip.to_string())
+        .collect()
 }
 
 struct TlsFingerprints {
@@ -900,23 +896,51 @@ mod tests {
     #[test]
     fn argo_preferred_ips_expand_dynamically_with_udp_reject() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = sample_config();
+        let mut cfg = sample_config();
         let sec = crate::test_secrets::fixture(&cfg);
+        let addresses: Vec<_> = (1..=40).rev().map(|i| format!("104.16.0.{i}")).collect();
         std::fs::create_dir_all(dir.path().join("etc/vps-sub-meter")).unwrap();
         std::fs::write(
             dir.path().join("etc/vps-sub-meter/argo-ips.txt"),
-            "# comment\n1.0.0.1\n127.0.0.1 # ignored private\n1.1.1.1\n",
+            format!(
+                "\u{feff}{}\r\n{}\t{}，{},{} # 1.1.1.1\r\n# 1.0.0.1\n{} 127.0.0.1 invalid\n",
+                addresses[0],
+                addresses[1],
+                addresses[2],
+                addresses[3],
+                addresses[4],
+                addresses.join(" ")
+            ),
         )
         .unwrap();
 
         let argo = compile_argo_clients(dir.path(), &cfg, &sec).unwrap();
         let clash: serde_yaml::Value = serde_yaml::from_str(&argo.clash_yaml).unwrap();
-        // 2 preferred IPs + 1 fallback domain = 3 nodes
-        assert_eq!(clash["proxies"].as_sequence().unwrap().len(), 3);
+        let proxies = clash["proxies"].as_sequence().unwrap();
+        let servers: Vec<_> = proxies
+            .iter()
+            .map(|p| p["server"].as_str().unwrap())
+            .collect();
+        let mut expected: Vec<_> = addresses.iter().map(String::as_str).collect();
+        expected.push(cfg.argo.tunnel_domain.as_str());
+        assert_eq!(servers, expected);
+        assert_eq!(argo.uri_txt.lines().count(), expected.len());
+        let sing_box: Value = serde_json::from_str(argo.sing_box_json.as_deref().unwrap()).unwrap();
+        let outbound_servers: Vec<_> = sing_box["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|outbound| outbound["server"].as_str())
+            .collect();
+        assert_eq!(outbound_servers, expected);
         assert_eq!(
             clash["rules"].as_sequence().unwrap()[0].as_str(),
             Some("NETWORK,udp,REJECT")
         );
+
+        cfg.argo.preferred_ips = Some(addresses.iter().map(|ip| ip.parse().unwrap()).collect());
+        cfg.validate().unwrap();
+        assert_eq!(load_argo_preferred_ips(dir.path(), &cfg), addresses);
     }
 
     #[test]

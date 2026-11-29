@@ -20,9 +20,9 @@
 
 REALITY 新装默认 SNI 是 `www.icloud.com`，来自 `/etc/vps-sub-meter/templates/default-config.toml` 的 `[nodes.vless_reality_pqc]` → `decoy_sni`，编辑模板即可调整新装默认值。已有部署应在主配置 `/etc/vps-sub-meter/config.toml` 里编辑同一字段，运行 `vsm apply` 后刷新客户端订阅。
 
-另可选原生集成 **Cloudflare Argo 隧道优选订阅**。`ly` 的 `2. 查看订阅与二维码` 可以先选直连或 Argo，再选客户端格式。`7. 管理 Argo 隧道` 可检查本机与公网订阅。节点和订阅域名的 DNS 需指向该隧道，域名相同时本机生成的回源规则按 URL 路径分流。若在 Cloudflare 控制台配置了回源规则，也应将 `/sub/…` 指向订阅监听端口，并将节点 WebSocket 路径指向对应 WS 入站。
+另可选原生集成 **Cloudflare Argo 隧道优选订阅**。无域名直连 IP 模式可同时启用 Argo。直连订阅使用 `http://<VPS IP>:<http_fallback_port>/sub/…`，Argo 订阅使用 `https://<argo.sub_domain>/sub/…`，两个链接分别提供各自的节点配置。`ly` 的 `2. 查看订阅与二维码` 可选直连或 Argo，再选客户端格式。`7. 管理 Argo 隧道` 可检查本机与公网订阅。Argo 节点和订阅域名的 DNS 需指向该隧道，域名相同时本机生成的回源规则按 URL 路径分流。若在 Cloudflare 控制台配置了回源规则，也应将 `/sub/…` 指向 Argo 订阅回源端口，并将节点 WebSocket 路径指向对应 WS 入站。
 
-在 `ly` → `7. 管理 Argo 隧道` → `1. 配置并启用` 或 `5. 更新优选 IP` 中，可输入最多 32 个公网 IPv4 地址，用逗号或空格分隔。回车保留当前设置，输入 `清空` 仅使用隧道域名，输入 `文件` 则从 `preferred_ips_file` 读取（默认 `/etc/vps-sub-meter/argo-ips.txt`）。确认后会重新生成订阅。也可以直接编辑 `config.toml` 中 `[argo]` 下的 `preferred_ips`，或在文件模式下更新 IP 文件，再运行 `vsm apply`。
+在 `ly` → `7. 管理 Argo 隧道` → `1. 配置并启用` 或 `5. 更新优选 IP` 中，可用逗号或空格分隔多个公网 IPv4 地址。回车保留当前设置，输入 `清空` 仅使用隧道域名，输入 `文件` 则从 `preferred_ips_file` 读取（默认 `/etc/vps-sub-meter/argo-ips.txt`）。文件支持混用换行、空格、制表符和中英文逗号，`#` 后的行内内容视为注释。文件内的有效公网 IPv4 会按首次出现的顺序去重，项目不限制优选 IP 的数量。更新文件或直接编辑 `config.toml` 中 `[argo]` 下的 `preferred_ips` 后，运行 `vsm apply` 使变更生效。
 
 ## 快速安装与全版本平滑升级
 

@@ -1465,6 +1465,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_ip_and_argo_serve_separate_subscriptions_after_preferred_ip_update() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let direct_port = TcpListener::bind(("0.0.0.0", 0)).await.unwrap();
+        let argo_port = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut cfg = Config {
+            public_ip: "203.0.113.10".into(),
+            ..crate::config::test_defaults()
+        };
+        cfg.nodes.hysteria2_hop.enabled = false;
+        cfg.server.http_fallback_port = direct_port.local_addr().unwrap().port();
+        cfg.argo.loopback_sub_port = argo_port.local_addr().unwrap().port();
+        cfg.argo.enabled = true;
+        cfg.argo.tunnel_domain = "tunnel.example.com".into();
+        cfg.argo.sub_domain = "argo.example.com".into();
+        cfg.save(root).unwrap();
+        let cert = crate::render::cert_paths(root, &cfg).fullchain;
+        fs::create_dir_all(Path::new(&cert).parent().unwrap()).unwrap();
+        fs::write(cert, include_bytes!("../tests/support/ip-mode-cert.txt")).unwrap();
+        let sec = crate::test_secrets::fixture(&cfg);
+        sec.save(root).unwrap();
+        let ips = root.join("etc/vps-sub-meter/argo-ips.txt");
+        fs::write(&ips, "104.16.0.1\n").unwrap();
+        apply::apply_all(root).unwrap();
+
+        drop((direct_port, argo_port));
+        let bound = bind_server(root.to_path_buf()).await.unwrap();
+        let server = tokio::spawn(run_bound_server(bound));
+        let token = sec.primary_token().unwrap();
+        let fetch = |port| async move {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let request = format!(
+                "GET /sub/{token}/clash.yaml HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+            let index_url = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("profile-web-page-url: "))
+                .unwrap();
+            (index_url.to_owned(), body.to_owned())
+        };
+
+        let direct = fetch(cfg.server.http_fallback_port).await;
+        let argo = fetch(cfg.argo.loopback_sub_port).await;
+        assert_eq!(
+            direct.0,
+            format!(
+                "http://203.0.113.10:{}/sub/{token}/index",
+                cfg.server.http_fallback_port
+            )
+        );
+        assert_eq!(
+            argo.0,
+            format!("https://argo.example.com/sub/{token}/index")
+        );
+        assert!(direct.1.contains("server: 203.0.113.10"));
+        assert!(argo.1.contains("server: 104.16.0.1"));
+        assert!(!argo.1.contains("server: 203.0.113.10"));
+
+        fs::write(&ips, "104.16.0.2 104.16.0.3\n").unwrap();
+        apply::apply_all(root).unwrap();
+
+        assert_eq!(fetch(cfg.server.http_fallback_port).await, direct);
+        let updated_argo = fetch(cfg.argo.loopback_sub_port).await;
+        assert_eq!(updated_argo.0, argo.0);
+        assert!(updated_argo.1.contains("server: 104.16.0.2"));
+        assert!(updated_argo.1.contains("server: 104.16.0.3"));
+        assert!(!updated_argo.1.contains("server: 104.16.0.1"));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn bind_server_fails_immediately_when_expected_port_is_occupied_even_under_operation_lock()
      {
         let dir = tempfile::tempdir().unwrap();

@@ -65,6 +65,7 @@ sub_domain = ""
 loopback_sub_port = 18081
 preferred_ips_file = "/etc/vps-sub-meter/argo-ips.txt"
 # 省略时读取 preferred_ips_file，设为 [] 时仅使用隧道域名。
+# 文件中的公网 IPv4 可用换行、空格或逗号分隔，# 后的内容视为注释。
 # preferred_ips = ["104.16.0.1", "104.17.0.1"]
 
 [[argo.ws_inbounds]]

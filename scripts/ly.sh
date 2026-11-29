@@ -1818,11 +1818,11 @@ manage_argo() {
           '.argo.enabled = true | .argo.tunnel_domain = $td | .argo.sub_domain = $sd' <<<"$current") || return 1
         confirm_label='确认写入 Argo 配置并生效'
       fi
-      printf '%s\n' '最多 32 个公网 IPv4，用逗号或空格分隔。' \
+      printf '%s\n' '可输入多个公网 IPv4，用逗号或空格分隔。' \
         '回车保留，输入「清空」仅用隧道域名，输入「文件」从文件读取。' >&2
       ask 'Argo 优选 IP（0 返回）' || return 0
       [[ -n $answer || -n $token || $reuse_token -eq 1 ]] || return 0
-      if ! updated=$(jq -c --arg input "$answer" '
+      if ! updated=$(jq -c --rawfile input <(printf '%s' "$answer") '
         if $input == "" then .
         elif $input == "清空" then .argo.preferred_ips = []
         elif $input == "文件" then del(.argo.preferred_ips)

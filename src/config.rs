@@ -15,7 +15,6 @@ pub const VAR_DIR: &str = "var/lib/vps-sub-meter";
 pub const LIB_DIR: &str = "usr/local/lib/vps-sub-meter";
 pub const CONFIG_REL: &str = "etc/vps-sub-meter/config.toml";
 pub const DEFAULT_CONFIG_REL: &str = "etc/vps-sub-meter/templates/default-config.toml";
-pub(crate) const MAX_ARGO_PREFERRED_IPS: usize = 32;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -847,11 +846,6 @@ impl Config {
 
     fn validate_argo_fields(&self) -> Result<(), ConfigError> {
         if let Some(ips) = &self.argo.preferred_ips {
-            if ips.len() > MAX_ARGO_PREFERRED_IPS {
-                return Err(ConfigError::Invalid(format!(
-                    "Argo 优选 IP 最多可配置 {MAX_ARGO_PREFERRED_IPS} 个"
-                )));
-            }
             let mut seen = BTreeSet::new();
             for &ip in ips {
                 if !is_public_ipv4(ip) {

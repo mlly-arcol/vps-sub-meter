@@ -973,7 +973,7 @@ function argo() {
   token.value = ui.token;
   token.placeholder = hasSavedToken ? "已保存 Token，留空即可沿用" : "粘贴 Cloudflare Zero Trust Tunnel Token";
   token.addEventListener("input", () => { ui.token = token.value; });
-  const addresses = element("textarea", { "aria-label": "优选公网 IPv4", placeholder: "最多 32 个公网 IPv4，用逗号或空格分隔" });
+  const addresses = element("textarea", { "aria-label": "优选公网 IPv4", placeholder: "用换行、空格或逗号分隔" });
   addresses.value = ui.addresses;
   addresses.addEventListener("input", () => { ui.addresses = addresses.value; });
   const preferred = element("label", {}, "优选公网 IPv4", addresses);
