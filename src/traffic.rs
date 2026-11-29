@@ -6,7 +6,7 @@
 //! - VPS `tx_bytes` (transmitted by VPS) => client `download`
 
 use chrono::{DateTime, Datelike, LocalResult, NaiveDate, TimeZone, Utc};
-use chrono_tz::Tz;
+use chrono_tz::{GapInfo, Tz};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -115,7 +115,7 @@ pub fn next_reset_after(config: &Config, now: DateTime<Utc>) -> Result<i64, Traf
     let mut month = local_now.month();
     for _ in 0..24 {
         let day = u32::from(config.traffic.reset_day).min(days_in_month(year, month));
-        let dt = resolve_local_datetime(tz, year, month, day, hour, min);
+        let dt = resolve_local_datetime(tz, year, month, day, hour, min)?;
         if dt.timestamp() > now.timestamp() {
             return Ok(dt.timestamp());
         }
@@ -148,20 +148,20 @@ fn resolve_local_datetime(
     day: u32,
     hour: u32,
     min: u32,
-) -> DateTime<Utc> {
+) -> Result<DateTime<Utc>, TrafficError> {
+    let invalid_time = || TrafficError::Schedule("无法解析账期的本地重置时间".into());
     let naive = NaiveDate::from_ymd_opt(year, month, day)
-        .unwrap()
-        .and_hms_opt(hour, min, 0)
-        .unwrap();
+        .and_then(|date| date.and_hms_opt(hour, min, 0))
+        .ok_or_else(invalid_time)?;
     match tz.from_local_datetime(&naive) {
-        LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => dt.with_timezone(&Utc),
+        LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => Ok(dt.with_timezone(&Utc)),
         LocalResult::None => {
-            // Spring-forward gap: advance 1 hour to the next valid instant.
-            let shifted = naive + chrono::Duration::hours(1);
-            tz.from_local_datetime(&shifted)
-                .earliest()
-                .unwrap()
-                .with_timezone(&Utc)
+            let gap = GapInfo::new(&naive, &tz).ok_or_else(invalid_time)?;
+            let (start, _) = gap.begin.ok_or_else(invalid_time)?;
+            let end = gap.end.ok_or_else(invalid_time)?.with_timezone(&Utc);
+            // Preserve the offset within the skipped interval using the actual gap length.
+            end.checked_add_signed(naive.signed_duration_since(start))
+                .ok_or_else(invalid_time)
         }
     }
 }
@@ -546,6 +546,18 @@ mod tests {
             format_time_in_tz(next, &cfg.traffic.display_tz),
             "2026-12-11 17:32"
         );
+    }
+
+    #[test]
+    fn reset_in_a_skipped_local_date_moves_forward_by_the_gap() {
+        let mut cfg = crate::config::test_defaults();
+        cfg.traffic.reset_day = 30;
+        cfg.traffic.reset_time = "10:15".into();
+        cfg.traffic.reset_tz = "Pacific/Apia".into();
+        let now = "2011-12-29T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let expected = "2011-12-30T20:15:00Z".parse::<DateTime<Utc>>().unwrap();
+
+        assert_eq!(next_reset_after(&cfg, now).unwrap(), expected.timestamp());
     }
 
     #[test]

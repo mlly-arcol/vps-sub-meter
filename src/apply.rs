@@ -552,12 +552,21 @@ pub fn apply_with_ops(
     apply_with_keys(root, false, candidate, revision, ops, inject_failure)
 }
 
-#[derive(Clone)]
 struct UnitSnapshot {
     unit: &'static str,
-    existed: bool,
     was_active: bool,
     was_enabled: bool,
+    switched: bool,
+}
+
+impl UnitSnapshot {
+    fn switch(&mut self, ops: &dyn HostOps, command: &[&str]) -> Result<(), ApplyError> {
+        // A command can alter the running process before reporting an error.
+        self.switched = true;
+        let mut args = command.to_vec();
+        args.push(self.unit);
+        ops.systemctl(&args)
+    }
 }
 
 fn hy2_rule_spec(config: &Config) -> Option<Hy2RuleSpec> {
@@ -779,24 +788,20 @@ fn apply_with_keys(
     } else {
         false
     };
-    let unit_snapshots: Vec<UnitSnapshot> = if manage_services {
+    let mut unit_snapshots = manage_services.then(|| {
         [
             "vps-sub-meter.service",
             "vps-sub-meter-xray.service",
             "vps-sub-meter-singbox.service",
             "vps-sub-meter-cert-renew.timer",
         ]
-        .into_iter()
         .map(|unit| UnitSnapshot {
             unit,
-            existed: ops.unit_exists(root, unit),
             was_active: ops.is_active(unit),
             was_enabled: ops.is_enabled(unit),
+            switched: false,
         })
-        .collect()
-    } else {
-        Vec::new()
-    };
+    });
     let old_hy2 = old_config.as_ref().and_then(hy2_rule_spec);
     let new_hy2 = hy2_rule_spec(&config);
 
@@ -824,7 +829,7 @@ fn apply_with_keys(
             old_hy2.as_ref(),
             new_hy2.as_ref(),
             ops,
-            manage_services,
+            unit_snapshots.as_mut(),
             external_cert_changed,
             inject_failure,
         )
@@ -855,44 +860,9 @@ fn apply_with_keys(
             })
         }
         Err(error) => {
-            let error = restore_files(&backups, error);
-            let error = if manage_services {
-                let mut err = error;
-                match old_hy2 {
-                    Some(ref spec) => {
-                        if let Err(e) = ops.apply_hy2(spec) {
-                            err = ApplyError::System(format!("{err}；恢复 Hy2 规则失败: {e}"));
-                        }
-                    }
-                    None => {
-                        let _ = ops.cleanup_hy2();
-                    }
-                }
-                let _ = ops.systemctl(&["daemon-reload"]);
-                for snap in &unit_snapshots {
-                    if !snap.existed {
-                        let _ = ops.systemctl(&["disable", "--now", snap.unit]);
-                        continue;
-                    }
-                    if snap.was_enabled {
-                        let _ = ops.systemctl(&["enable", snap.unit]);
-                    } else {
-                        let _ = ops.systemctl(&["disable", snap.unit]);
-                    }
-                    if snap.was_active {
-                        if snap.unit == "vps-sub-meter.service"
-                            || (external_cert_changed && core_uses_certificate(&config, snap.unit))
-                            || !ops.is_active(snap.unit)
-                        {
-                            let _ = ops.systemctl(&["restart", snap.unit]);
-                        }
-                    } else if ops.is_active(snap.unit) {
-                        let _ = ops.systemctl(&["stop", snap.unit]);
-                    }
-                }
-                err
-            } else {
-                error
+            let error = match &unit_snapshots {
+                Some(units) => rollback_apply(ops, units, &backups, old_hy2.as_ref(), error),
+                None => restore_files(&backups, error),
             };
             if store::current_generation(root)
                 .is_ok_and(|generation| generation.is_none_or(|m| m.id != gen_id))
@@ -901,6 +871,61 @@ fn apply_with_keys(
             }
             Err(error)
         }
+    }
+}
+
+fn rollback_apply(
+    ops: &dyn HostOps,
+    units: &[UnitSnapshot],
+    backups: &[FileBackup],
+    old_hy2: Option<&Hy2RuleSpec>,
+    error: ApplyError,
+) -> ApplyError {
+    let mut failures = Vec::new();
+    let mut record = |result: Result<(), ApplyError>| {
+        if let Err(error) = result {
+            failures.push(error.to_string());
+        }
+    };
+
+    // Release candidate listeners before starting any service with its old ports.
+    for snap in units.iter().rev() {
+        if snap.switched || (!snap.was_active && ops.is_active(snap.unit)) {
+            record(ops.systemctl(&["stop", snap.unit]));
+        }
+        // Remove new enablement links while their unit files are still present.
+        if !snap.was_enabled && ops.is_enabled(snap.unit) {
+            record(ops.systemctl(&["disable", snap.unit]));
+        }
+    }
+
+    let error = restore_files(backups, error);
+    record(ops.systemctl(&["daemon-reload"]));
+    if !ops.hy2_rule_matches(old_hy2) {
+        record(match old_hy2 {
+            Some(spec) => ops.apply_hy2(spec),
+            None => ops.cleanup_hy2(),
+        });
+    }
+
+    for snap in units {
+        if snap.was_enabled && !ops.is_enabled(snap.unit) {
+            record(ops.systemctl(&["enable", snap.unit]));
+        }
+        if snap.was_active && (snap.switched || !ops.is_active(snap.unit)) {
+            record(
+                ops.systemctl(&["start", snap.unit])
+                    .and_then(|()| ops.verify_unit_active(snap.unit)),
+            );
+        }
+    }
+    if failures.is_empty() {
+        error
+    } else {
+        ApplyError::System(format!(
+            "{error}；恢复运行状态失败: {}",
+            failures.join("；")
+        ))
     }
 }
 
@@ -917,7 +942,7 @@ fn execute_differential_commit(
     old_hy2: Option<&Hy2RuleSpec>,
     new_hy2: Option<&Hy2RuleSpec>,
     ops: &dyn HostOps,
-    manage_services: bool,
+    unit_snapshots: Option<&mut [UnitSnapshot; 4]>,
     external_cert_changed: bool,
     inject_failure: Option<FailureStage>,
 ) -> Result<(bool, bool, bool, bool), ApplyError> {
@@ -980,7 +1005,7 @@ fn execute_differential_commit(
     }
     write_systemd_units(root, config)?;
 
-    if !manage_services {
+    let Some([serve, xray, singbox, renew_timer]) = unit_snapshots else {
         store::write_atomic_preserving_owner(
             &root.join(CURRENT_REL),
             &serde_json::to_vec_pretty(meta).unwrap(),
@@ -992,7 +1017,7 @@ fn execute_differential_commit(
             false,
             old_hy2 != new_hy2,
         ));
-    }
+    };
 
     if inject_failure == Some(FailureStage::BeforeServiceSwitch) {
         return Err(ApplyError::System("注入失败: 服务切换前中止".into()));
@@ -1011,29 +1036,25 @@ fn execute_differential_commit(
         ops.systemctl(&["daemon-reload"])?;
     }
 
-    if xray_releases_https_port && ops.is_active("vps-sub-meter-xray.service") {
-        ops.systemctl(&["stop", "vps-sub-meter-xray.service"])?;
+    if xray_releases_https_port && ops.is_active(xray.unit) {
+        xray.switch(ops, &["stop"])?;
     }
 
     // Reconcile vps-sub-meter.service only when listener/TLS/unit changed or service isn't active.
-    let serve_was_active = ops.is_active("vps-sub-meter.service");
-    let old_serve_pid = ops.main_pid("vps-sub-meter.service");
+    let serve_was_active = ops.is_active(serve.unit);
+    let old_serve_pid = ops.main_pid(serve.unit);
     let serve_needs_restart =
         !serve_was_active || vsm_unit_changed || serve_listener_or_tls_changed(old_config, config);
-    if !ops.is_enabled("vps-sub-meter.service") {
-        ops.systemctl(&["enable", "vps-sub-meter.service"])?;
+    if !ops.is_enabled(serve.unit) {
+        ops.systemctl(&["enable", serve.unit])?;
     }
     let serve_restarted = if serve_needs_restart {
-        if serve_was_active {
-            ops.systemctl(&["restart", "vps-sub-meter.service"])?;
-        } else {
-            ops.systemctl(&["start", "vps-sub-meter.service"])?;
-        }
+        serve.switch(ops, &[if serve_was_active { "restart" } else { "start" }])?;
         ops.verify_serve_ready(root, config, old_serve_pid, true)?;
         true
     } else {
         if external_cert_changed {
-            ops.systemctl(&["reload", "vps-sub-meter.service"])?;
+            serve.switch(ops, &["reload"])?;
         }
         ops.verify_serve_ready(root, config, old_serve_pid, false)?;
         false
@@ -1056,7 +1077,7 @@ fn execute_differential_commit(
     let xray_restarted = reconcile_core_unit(
         ops,
         root,
-        "vps-sub-meter-xray.service",
+        xray,
         compiled.xray_server.is_some(),
         xray_json_changed
             || xray_unit_changed
@@ -1066,7 +1087,7 @@ fn execute_differential_commit(
     let sb_restarted = reconcile_core_unit(
         ops,
         root,
-        "vps-sub-meter-singbox.service",
+        singbox,
         compiled.singbox_server.is_some(),
         sb_json_changed
             || sb_unit_non_hy2_changed
@@ -1075,16 +1096,13 @@ fn execute_differential_commit(
     )?;
 
     if config.manages_acme() {
-        if !ops.is_active("vps-sub-meter-cert-renew.timer")
-            || !ops.is_enabled("vps-sub-meter-cert-renew.timer")
-        {
-            ops.systemctl(&["enable", "--now", "vps-sub-meter-cert-renew.timer"])?;
+        if !ops.is_active(renew_timer.unit) || !ops.is_enabled(renew_timer.unit) {
+            renew_timer.switch(ops, &["enable", "--now"])?;
         }
-    } else if ops.unit_exists(root, "vps-sub-meter-cert-renew.timer")
-        && (ops.is_active("vps-sub-meter-cert-renew.timer")
-            || ops.is_enabled("vps-sub-meter-cert-renew.timer"))
+    } else if ops.unit_exists(root, renew_timer.unit)
+        && (ops.is_active(renew_timer.unit) || ops.is_enabled(renew_timer.unit))
     {
-        ops.systemctl(&["disable", "--now", "vps-sub-meter-cert-renew.timer"])?;
+        renew_timer.switch(ops, &["disable", "--now"])?;
     }
 
     if inject_failure == Some(FailureStage::AfterServiceSwitch) {
@@ -1113,26 +1131,23 @@ fn execute_differential_commit(
 fn reconcile_core_unit(
     ops: &dyn HostOps,
     root: &Path,
-    unit: &str,
+    snapshot: &mut UnitSnapshot,
     enabled: bool,
     config_or_unit_changed: bool,
 ) -> Result<bool, ApplyError> {
+    let unit = snapshot.unit;
     if enabled {
         if !ops.is_enabled(unit) {
             ops.systemctl(&["enable", unit])?;
         }
         let active = ops.is_active(unit);
         if config_or_unit_changed || !active {
-            if active {
-                ops.systemctl(&["restart", unit])?;
-            } else {
-                ops.systemctl(&["start", unit])?;
-            }
+            snapshot.switch(ops, &[if active { "restart" } else { "start" }])?;
             ops.verify_unit_active(unit)?;
             return Ok(true);
         }
     } else if ops.unit_exists(root, unit) && (ops.is_active(unit) || ops.is_enabled(unit)) {
-        let _ = ops.systemctl(&["disable", "--now", unit]);
+        snapshot.switch(ops, &["disable", "--now"])?;
     }
     Ok(false)
 }
@@ -1420,6 +1435,7 @@ mod tests {
         pids: RefCell<BTreeMap<String, u32>>,
         hy2: RefCell<Option<Hy2RuleSpec>>,
         calls: RefCell<Vec<String>>,
+        fail_command: Option<&'static str>,
         ufw_warning: Option<String>,
     }
 
@@ -1431,6 +1447,7 @@ mod tests {
                 pids: RefCell::new(BTreeMap::new()),
                 hy2: RefCell::new(None),
                 calls: RefCell::new(Vec::new()),
+                fail_command: None,
                 ufw_warning: None,
             }
         }
@@ -1444,9 +1461,11 @@ mod tests {
             true
         }
         fn systemctl(&self, args: &[&str]) -> Result<(), ApplyError> {
-            self.calls
-                .borrow_mut()
-                .push(format!("systemctl {}", args.join(" ")));
+            let command = args.join(" ");
+            self.calls.borrow_mut().push(format!("systemctl {command}"));
+            if self.fail_command == Some(command.as_str()) {
+                return Err(ApplyError::System(format!("模拟 systemctl {command} 失败")));
+            }
             let cmd = args.first().copied().unwrap_or("");
             if cmd == "enable" {
                 let mut idx = 1;
@@ -1666,13 +1685,17 @@ mod tests {
         broken_cfg.nodes.hysteria2_hop.hop_range = Some("32000-35000".into());
         broken_cfg.nodes.anytls_tcp.port = 24443;
         for stage in [
+            FailureStage::BeforeServiceSwitch,
             FailureStage::AfterServiceSwitch,
             FailureStage::DuringGenerationPublish,
         ] {
+            ops.calls.borrow_mut().clear();
+            let old_config = fs::read(root.join(SINGBOX_CONFIG_REL)).unwrap();
             let err = apply_with_ops(root, Some(broken_cfg.clone()), None, &ops, Some(stage))
                 .unwrap_err();
             assert!(!err.to_string().is_empty());
             assert_eq!(Config::load(root).unwrap(), hy2_cfg);
+            assert_eq!(fs::read(root.join(SINGBOX_CONFIG_REL)).unwrap(), old_config);
             assert_eq!(ops.hy2.borrow().as_ref().unwrap().range, "31000-35000");
             assert_eq!(
                 store::current_generation(root).unwrap().unwrap().id,
@@ -1680,7 +1703,103 @@ mod tests {
             );
             assert!(ops.is_active("vps-sub-meter.service"));
             assert!(ops.is_active("vps-sub-meter-singbox.service"));
+            let calls = ops.calls.borrow();
+            assert!(
+                !calls
+                    .iter()
+                    .any(|call| call == "systemctl restart vps-sub-meter.service")
+            );
+            let singbox_switches: Vec<_> = calls
+                .iter()
+                .filter(|call| call.ends_with(" vps-sub-meter-singbox.service"))
+                .map(String::as_str)
+                .collect();
+            if stage == FailureStage::BeforeServiceSwitch {
+                assert!(singbox_switches.is_empty());
+            } else {
+                assert_eq!(
+                    singbox_switches,
+                    [
+                        "systemctl restart vps-sub-meter-singbox.service",
+                        "systemctl stop vps-sub-meter-singbox.service",
+                        "systemctl start vps-sub-meter-singbox.service",
+                    ]
+                );
+            }
         }
+    }
+
+    #[test]
+    fn failed_core_disable_keeps_the_previous_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cfg = Config {
+            domain: "sub.example.com".into(),
+            public_ip: "203.0.113.10".into(),
+            ..crate::config::test_defaults()
+        };
+        crate::test_secrets::fixture(&cfg).save(root).unwrap();
+        let mut ops = FakeHostOps::new();
+        let previous = apply_with_ops(root, Some(cfg.clone()), None, &ops, None).unwrap();
+
+        let mut candidate = cfg.clone();
+        candidate.nodes.anytls_tcp.enabled = false;
+        candidate.nodes.hysteria2_hop.enabled = false;
+        candidate.nodes.tuic_bbr.enabled = false;
+        ops.fail_command = Some("disable --now vps-sub-meter-singbox.service");
+        let error = apply_with_ops(root, Some(candidate), None, &ops, None).unwrap_err();
+
+        assert!(error.to_string().contains("disable --now"));
+        assert_eq!(Config::load(root).unwrap(), cfg);
+        assert_eq!(
+            store::current_generation(root).unwrap().unwrap().id,
+            previous.generation_id
+        );
+        assert!(ops.is_active("vps-sub-meter-singbox.service"));
+        assert!(ops.is_enabled("vps-sub-meter-singbox.service"));
+    }
+
+    #[test]
+    fn rollback_releases_xray_https_port_before_restoring_direct_https() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = Config {
+            domain: "sub.example.com".into(),
+            public_ip: "203.0.113.10".into(),
+            ..crate::config::test_defaults()
+        };
+        cfg.nodes.vless_reality_pqc.enabled = false;
+        let mut candidate = cfg.clone();
+        candidate.nodes.vless_reality_pqc.enabled = true;
+        assert!(!cfg.xray_fronts_443());
+        assert!(candidate.xray_fronts_443());
+        crate::test_secrets::fixture(&candidate).save(root).unwrap();
+        let ops = FakeHostOps::new();
+        apply_with_ops(root, Some(cfg.clone()), None, &ops, None).unwrap();
+        ops.calls.borrow_mut().clear();
+
+        apply_with_ops(
+            root,
+            Some(candidate),
+            None,
+            &ops,
+            Some(FailureStage::DuringGenerationPublish),
+        )
+        .unwrap_err();
+
+        let calls = ops.calls.borrow();
+        let stop_xray = calls
+            .iter()
+            .position(|call| call == "systemctl stop vps-sub-meter-xray.service")
+            .unwrap();
+        let restore_https = calls
+            .iter()
+            .position(|call| call == "systemctl start vps-sub-meter.service")
+            .unwrap();
+        assert!(stop_xray < restore_https);
+        assert_eq!(Config::load(root).unwrap(), cfg);
+        assert!(ops.is_active("vps-sub-meter-xray.service"));
+        assert!(ops.is_active("vps-sub-meter.service"));
     }
 
     #[test]
