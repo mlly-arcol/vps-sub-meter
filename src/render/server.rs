@@ -366,27 +366,32 @@ pub fn compile_singbox_server(
         }
     }
 
-    let mut rules = Vec::new();
-    if config.ipv4_only {
-        rules.push(json!({ "action": "resolve", "strategy": "ipv4_only" }));
-    }
-    rules.push(json!({ "action": "reject", "ip_cidr": ["198.18.0.0/15"] }));
-    rules.push(json!({ "action": "reject", "ip_is_private": true }));
-    rules.push(json!({
-        "action": "reject",
-        "ip_cidr": [
-            "0.0.0.0/8",
-            "127.0.0.0/8",
-            "169.254.0.0/16",
-            "224.0.0.0/4",
-            "::1/128",
-            "fe80::/10"
-        ]
-    }));
+    // Resolve before the IP rules in both network modes. The direct outbound
+    // uses these same resolved addresses when it connects.
+    let rules = json!([
+        {
+            "action": "resolve",
+            "strategy": if config.ipv4_only { "ipv4_only" } else { "prefer_ipv4" }
+        },
+        { "action": "reject", "ip_is_private": true },
+        {
+            "action": "reject",
+            "ip_cidr": [
+                "0.0.0.0/8",
+                "100.64.0.0/10",
+                "127.0.0.0/8",
+                "169.254.0.0/16",
+                "198.18.0.0/15",
+                "224.0.0.0/4",
+                "::1/128",
+                "fe80::/10"
+            ]
+        }
+    ]);
 
     let doc = json!({
         "log": { "level": "warn" },
-        "dns": { "strategy": if config.ipv4_only { "ipv4_only" } else { "prefer_ipv4" } },
+        "dns": { "servers": [{ "type": "local", "tag": "system" }] },
         "inbounds": inbounds,
         "outbounds": [{ "type": "direct", "tag": "direct" }],
         "route": { "rules": rules }
@@ -443,5 +448,17 @@ mod tests {
         );
         assert_eq!(sb["inbounds"][1]["obfs"]["type"], "salamander");
         assert_eq!(sb["inbounds"][2]["congestion_control"], "bbr");
+        assert_eq!(sb["dns"]["servers"][0]["type"], "local");
+        assert_eq!(sb["route"]["rules"][0]["action"], "resolve");
+        assert_eq!(sb["route"]["rules"][0]["strategy"], "ipv4_only");
+        assert_eq!(sb["route"]["rules"][1]["ip_is_private"], true);
+
+        cfg.ipv4_only = false;
+        let dual_stack = compile_all(dir.path(), &cfg, &sec).unwrap();
+        let sb: Value =
+            serde_json::from_str(dual_stack.singbox_server.as_deref().unwrap()).unwrap();
+        assert_eq!(sb["route"]["rules"][0]["action"], "resolve");
+        assert_eq!(sb["route"]["rules"][0]["strategy"], "prefer_ipv4");
+        assert_eq!(sb["route"]["rules"][1]["ip_is_private"], true);
     }
 }
