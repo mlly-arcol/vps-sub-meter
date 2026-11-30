@@ -40,11 +40,18 @@ jobs:
         run: |
           set -euo pipefail
           tag=${INPUT_TAG:-${GITHUB_REF_NAME}}
-          [[ "$tag" == v* ]] || { echo "tag must start with v" >&2; exit 1; }
+          if [[ "$tag" != v* ]] || ! git check-ref-format "refs/tags/$tag"; then
+            echo "invalid release tag" >&2
+            exit 1
+          fi
+          commit=$(git rev-parse --verify "refs/tags/$tag^{commit}")
+          if [[ "$commit" != "$(git rev-parse HEAD)" ]]; then
+            echo "release tag must point to the workflow commit" >&2
+            exit 1
+          fi
           [ -n "${PUBLIC_KEY_HEX:-}" ] || { echo "missing release public key var" >&2; exit 1; }
           [ "$PUBLIC_KEY_HEX" != "$DEV_PUBLIC_KEY_HEX" ] || { echo "dev public key forbidden" >&2; exit 1; }
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\ncommit=%s\n' "$tag" "$commit" >> "$GITHUB_OUTPUT"
 
   ci:
     needs: validate

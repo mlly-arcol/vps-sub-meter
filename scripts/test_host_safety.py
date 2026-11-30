@@ -1,6 +1,7 @@
 from pathlib import Path
 import subprocess
 import tempfile
+import textwrap
 import unittest
 
 
@@ -224,6 +225,33 @@ esac""",
         manifest_idx = yml.index("bash scripts/generate-manifest.sh")
         self.assertLess(prep_idx, tar_idx)
         self.assertLess(tar_idx, manifest_idx)
+
+    def test_release_workflow_requires_the_tag_to_match_the_build_commit(self):
+        workflow = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        script = workflow.split("      - id: release\n", 1)[1].split("        run: |\n", 1)[1]
+        script = textwrap.dedent(script.split("\n  ci:", 1)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            validate = work / "validate.sh"
+            validate.write_text(script, encoding="utf-8", newline="\n")
+            result = run_bash(
+                f"""
+                cd '{to_bash_path(work)}'
+                git init --quiet
+                git -c user.name=Fixture -c user.email=fixture@example.com commit --quiet --allow-empty -m first
+                git -c user.name=Fixture -c user.email=fixture@example.com tag -a v1.0.0 -m release
+                export INPUT_TAG=v1.0.0 PUBLIC_KEY_HEX=fixture DEV_PUBLIC_KEY_HEX=dev
+                export GITHUB_OUTPUT="$PWD/outputs"
+                bash validate.sh
+                grep -Fx 'tag=v1.0.0' "$GITHUB_OUTPUT"
+                grep -Fx "commit=$(git rev-parse HEAD)" "$GITHUB_OUTPUT"
+                git -c user.name=Fixture -c user.email=fixture@example.com commit --quiet --allow-empty -m second
+                if bash validate.sh; then exit 1; fi
+                test "$(wc -l <"$GITHUB_OUTPUT")" -eq 2
+                """,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("release tag must point to the workflow commit", result.stderr)
 
     def test_release_upgrade_without_key_stops_before_download_or_build(self):
         with tempfile.TemporaryDirectory() as tmp:
