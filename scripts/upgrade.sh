@@ -9,7 +9,7 @@ set -euo pipefail
 #
 # Signature placeholder replaced by prepare-installer.py in signed releases.
 VSM_PUBLIC_KEY_PEM='@VSM_RELEASE_PUBLIC_KEY_PEM@'
-# @VSM_RELEASE_VERSION_CHECK@
+# @VSM_RELEASE_CHECKS@
 REPO_SLUG="xiaolingxiaoying/vps-sub-meter"
 
 usage() {
@@ -581,6 +581,7 @@ else
 
   curl --fail --location --silent --show-error "$bin_url" >"$WORK_DIR/vps-sub-meter"
   printf '%s  %s\n' "$bin_sha" "$WORK_DIR/vps-sub-meter" | sha256sum --check --status
+  check_release_binary_arch "$WORK_DIR/vps-sub-meter" "$arch"
   chmod 0755 "$WORK_DIR/vps-sub-meter"
 
   if [[ -n "$bundle_url" && -n "$bundle_sha" ]]; then

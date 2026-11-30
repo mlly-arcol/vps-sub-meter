@@ -5,7 +5,7 @@ set -euo pipefail
 # vps-sub-meter bootstrap & local installer.
 # Signature placeholder replaced by prepare-installer.py in signed releases.
 VSM_PUBLIC_KEY_PEM='@VSM_RELEASE_PUBLIC_KEY_PEM@'
-# @VSM_RELEASE_VERSION_CHECK@
+# @VSM_RELEASE_CHECKS@
 
 red()   { echo -e "\033[31m\033[01m$*\033[0m"; }
 green() { echo -e "\033[32m\033[01m$*\033[0m"; }
@@ -314,9 +314,8 @@ EOF
   done
 }
 
-ensure_accounts_and_dirs
-
 if [[ -n "$LOCAL_DIR" ]]; then
+  ensure_accounts_and_dirs
   install_from_dir "$LOCAL_DIR"
   green "vps-sub-meter 本地安装完成（快捷命令: vsm / ly）"
   exit 0
@@ -360,6 +359,7 @@ bundle_sha=$(jq -r '.bundle.sha256 // empty' "$work_dir/manifest.json")
 
 curl --fail --location --silent --show-error "$bin_url" >"$work_dir/vps-sub-meter"
 printf '%s  %s\n' "$bin_sha" "$work_dir/vps-sub-meter" | sha256sum --check --status
+check_release_binary_arch "$work_dir/vps-sub-meter" "$arch"
 chmod 0755 "$work_dir/vps-sub-meter"
 
 if [[ -n "$bundle_url" && -n "$bundle_sha" ]]; then
@@ -368,6 +368,7 @@ if [[ -n "$bundle_url" && -n "$bundle_sha" ]]; then
   tar -xzf "$work_dir/bundle.tar.gz" -C "$work_dir"
 fi
 
+ensure_accounts_and_dirs
 install_from_dir "$work_dir"
 green "vps-sub-meter 已安装（快捷命令: vsm / ly）"
 

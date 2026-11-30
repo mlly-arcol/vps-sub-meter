@@ -51,3 +51,21 @@ check_release_version() {
     return 2
   fi
 }
+
+check_release_binary_arch() {
+  local binary=$1 arch=$2 machine header
+  local -a bytes
+  case "$arch" in
+    amd64) machine=3e ;; # EM_X86_64
+    arm64) machine=b7 ;; # EM_AARCH64
+    *) return 2 ;;
+  esac
+  header=$(od -An -v -tx1 -w20 -N20 -- "$binary") || return 2
+  read -r -a bytes <<<"$header"
+  # ELF magic, ELFCLASS64, little endian, and the two-byte e_machine field.
+  if [[ ${#bytes[@]} != 20 || ${bytes[*]:0:6} != '7f 45 4c 46 02 01' ||
+        ${bytes[18]} != "$machine" || ${bytes[19]} != 00 ]]; then
+    echo "发布二进制与当前系统架构 ${arch} 不匹配" >&2
+    return 2
+  fi
+}

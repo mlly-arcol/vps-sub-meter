@@ -285,7 +285,7 @@ esac""",
                 '#!/bin/sh\nprintf "%s\\n" "vps-sub-meter 2.3.2"\n', encoding="utf-8", newline="\n"
             )
             installed.chmod(0o755)
-            version_check = to_bash_path(REPO_ROOT / "scripts/release-version.sh")
+            version_check = to_bash_path(REPO_ROOT / "scripts/release-checks.sh")
             installed_b = to_bash_path(installed)
             result = run_bash(
                 f"""
@@ -300,6 +300,27 @@ esac""",
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(result.stderr.count("拒绝在线降级"), 2)
+
+    def test_release_binary_must_match_the_host_architecture(self):
+        release_checks = to_bash_path(REPO_ROOT / "scripts/release-checks.sh")
+        result = run_bash(
+            f"""
+            source '{release_checks}'
+            native=$(dpkg --print-architecture)
+            case "$native" in
+              amd64) other=arm64 ;;
+              arm64) other=amd64 ;;
+              *) exit 77 ;;
+            esac
+            check_release_binary_arch /bin/sh "$native"
+            if check_release_binary_arch /bin/sh "$other"; then exit 1; fi
+            if check_release_binary_arch /dev/null "$native"; then exit 1; fi
+            """,
+        )
+        if result.returncode == 77:
+            self.skipTest("release artifacts are only available for amd64 and arm64")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr.count("不匹配"), 2)
 
     def test_signed_older_installer_manifest_is_rejected_before_payload_download(self):
         if run_bash("command -v jq >/dev/null").returncode != 0:

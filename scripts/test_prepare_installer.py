@@ -30,9 +30,10 @@ class InstallerTrustTests(unittest.TestCase):
 
         for template in ("install.sh", "upgrade.sh"):
             packaged = render(key, Path(__file__).with_name(template))
-            self.assertNotIn("@VSM_RELEASE_VERSION_CHECK@", packaged)
+            self.assertNotIn("@VSM_RELEASE_CHECKS@", packaged)
             self.assertIn("check_release_version() {", packaged)
             self.assertIn('check_release_version "$release_version"', packaged)
+            self.assertIn('check_release_binary_arch "', packaged)
 
 
 if __name__ == "__main__":
