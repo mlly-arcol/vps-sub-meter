@@ -662,7 +662,7 @@ fn handle_acme(req: &Request<Incoming>, root: &Path) -> Response<Full<Bytes>> {
     let path = root
         .join("var/lib/vps-sub-meter/acme-webroot/.well-known/acme-challenge")
         .join(token);
-    match store::read_no_follow(&path) {
+    match store::read_runtime_state(&path) {
         Ok(bytes) => Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", "text/plain; charset=utf-8")

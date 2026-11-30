@@ -128,6 +128,26 @@ prepare_state_directory() {
   fi
 }
 
+prepare_acme_webroot() {
+  local webroot="$STATE_DIR/acme-webroot" dir
+  for dir in "$webroot" "$webroot/.well-known" "$webroot/.well-known/acme-challenge"; do
+    if [[ -L "$dir" || ( -e "$dir" && ! -d "$dir" ) ]]; then
+      echo "拒绝使用不安全的 ACME 目录：$dir" >&2
+      return 2
+    fi
+    mkdir -p "$dir"
+    if [[ "$ROOT" == / ]]; then
+      # Secure each parent before inspecting its child. Old installations
+      # gave the subscription daemon ownership of this entire tree.
+      chown -h root:root "$dir"
+      chmod 0755 "$dir"
+    fi
+  done
+  if [[ "$ROOT" == / ]]; then
+    find -P "$dir" -mindepth 1 -maxdepth 1 ! -type d \( ! -uid 0 -o -type l -o -perm /022 \) -delete
+  fi
+}
+
 init_host_state() {
   mkdir -p "${prefix}/var/lib/vps-sub-meter"
   if [[ ! -f "$HOST_STATE" ]]; then
@@ -201,10 +221,10 @@ ensure_accounts_and_dirs() {
   done
 
   prepare_state_directory
+  prepare_acme_webroot
   mkdir -p "${prefix}/etc/vps-sub-meter/templates" \
            "${prefix}/etc/vps-sub-meter/xray" \
            "${prefix}/etc/vps-sub-meter/sing-box" \
-           "${prefix}/var/lib/vps-sub-meter/acme-webroot/.well-known/acme-challenge" \
            "${prefix}/var/lib/vps-sub-meter/certificates" \
            "${prefix}/var/lib/vps-sub-meter/generations" \
            "${prefix}/usr/local/lib/vps-sub-meter" \
@@ -222,8 +242,6 @@ ensure_accounts_and_dirs() {
 
     chown root:vps-sub-meter /var/lib/vps-sub-meter /var/lib/vps-sub-meter/generations
     chmod 0750 /var/lib/vps-sub-meter/generations
-    chown -R vps-sub-meter:vps-sub-meter /var/lib/vps-sub-meter/acme-webroot
-    chmod 0755 /var/lib/vps-sub-meter/acme-webroot /var/lib/vps-sub-meter/acme-webroot/.well-known
     chown root:vsm-cert /var/lib/vps-sub-meter/certificates
     chmod 0750 /var/lib/vps-sub-meter/certificates
   fi

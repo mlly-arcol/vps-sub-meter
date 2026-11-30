@@ -36,8 +36,31 @@ validate_domain_arg() {
 }
 
 ensure_webroot_dir() {
-  mkdir -p "${WEBROOT}/.well-known/acme-challenge"
-  chmod 0755 "${WEBROOT}" "${WEBROOT}/.well-known" "${WEBROOT}/.well-known/acme-challenge"
+  local dir owner mode
+  if [[ "$VSM_ROOT" == / && "$WEBROOT" == /var/lib/vps-sub-meter/acme-webroot ]]; then
+    dir=${WEBROOT%/*}
+    [[ ! -L "$dir" && -d "$dir" ]] || return 2
+    read -r owner mode < <(stat -c '%u %a' -- "$dir") || return
+    if [[ "$owner" != 0 || $((8#$mode & 022)) != 0 ]]; then
+      echo "ACME 父目录权限不安全，请通过安装器升级：$dir" >&2
+      return 2
+    fi
+  fi
+  for dir in "$WEBROOT" "$WEBROOT/.well-known" "$WEBROOT/.well-known/acme-challenge"; do
+    if [[ -L "$dir" || ( -e "$dir" && ! -d "$dir" ) ]]; then
+      echo "拒绝使用不安全的 ACME 目录：$dir" >&2
+      return 2
+    fi
+    mkdir -p -- "$dir" || return
+    if [[ "$VSM_ROOT" == / ]]; then
+      read -r owner mode < <(stat -c '%u %a' -- "$dir") || return
+      if [[ "$owner" != 0 || $((8#$mode & 022)) != 0 ]]; then
+        echo "ACME 目录必须由 root 所有且仅 root 可写，请通过安装器升级：$dir" >&2
+        return 2
+      fi
+    fi
+    chmod 0755 -- "$dir" || return
+  done
 }
 
 ensure_acme_sh() {
@@ -193,13 +216,16 @@ port_80_in_use() {
 }
 
 vsm_serves_webroot() {
-  ensure_webroot_dir
+  ensure_webroot_dir || return
   command -v curl >/dev/null 2>&1 || return 1
-  local probe="vsm-probe-$$-${RANDOM:-0}"
-  local probe_file="${WEBROOT}/.well-known/acme-challenge/${probe}"
+  local probe probe_file
+  probe_file=$(mktemp "${WEBROOT}/.well-known/acme-challenge/vsm-probe-XXXXXXXXXXXX") || return
+  probe=${probe_file##*/}
   local token="vsm-ok-${probe}"
-  printf '%s' "$token" >"$probe_file"
-  chmod 0644 "$probe_file"
+  if ! printf '%s' "$token" >"$probe_file" || ! chmod 0644 "$probe_file"; then
+    rm -f -- "$probe_file"
+    return 1
+  fi
   local body=""
   body=$(curl --disable --noproxy '*' --silent --max-time 2 \
     "http://127.0.0.1:80/.well-known/acme-challenge/${probe}" 2>/dev/null || true)
@@ -553,7 +579,7 @@ write_renew_status() {
 run_acme_issue() {
   local domain=${1:?missing domain}
   local email=${2:-}
-  ensure_webroot_dir
+  ensure_webroot_dir || return
   ensure_acme_sh "$email"
   local mode_args=(--standalone)
   if should_use_webroot; then
@@ -580,7 +606,7 @@ renew_domain() {
 
   case "$provider" in
     acme)
-      ensure_webroot_dir
+      ensure_webroot_dir || { rm -f -- "$log_file"; return 2; }
       if should_use_webroot; then
         reconcile_acme_webroot "$domain" "webroot"
       else
@@ -628,7 +654,7 @@ renew_domain() {
       write_renew_status "$domain" "ok" "$source" "$provider" "证书已续期并安装" "" || true
       ;;
     certbot)
-      ensure_webroot_dir
+      ensure_webroot_dir || { rm -f -- "$log_file"; return 2; }
       local cb_args=(renew --cert-name "$domain" --non-interactive --no-random-sleep-on-renew)
       local le_conf="${LE_RENEWAL_BASE}/${domain}.conf"
       if should_use_webroot && [[ -r "$le_conf" ]] && grep -Eq '^[[:space:]]*authenticator[[:space:]]*=[[:space:]]*standalone([[:space:]]|$)' "$le_conf"; then
