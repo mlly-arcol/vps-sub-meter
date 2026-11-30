@@ -107,7 +107,7 @@ vsm traffic checkpoint # 立即刷新流量账本到磁盘
 
 IP 模式的直连订阅通过 HTTP 发布，其中包含连接凭据和指纹。请通过 SSH 等可信渠道获取配置并导入，或绑定域名启用 HTTPS。手动更换 IP 模式证书后，运行 `vsm apply` 重新生成配置，再用 `cert.sh reload www.bing.com` 让内核加载证书，并通过可信渠道刷新客户端。
 
-节点和 Argo 在 `config.toml` 中编辑，保存后执行 `vsm apply`。Argo 隧道部署用 `argo.sh setup`。组件更新用 `cores.sh update`，证书续期用 `cert.sh renew`，内核参数调优用 `net.sh tune-sysctl`。这些脚本安装在 `/usr/local/lib/vps-sub-meter/`。
+节点和 Argo 在 `config.toml` 中编辑，保存后执行 `vsm apply`。Argo 隧道部署用 `argo.sh setup` 隐藏输入 Token，自动化可用 `argo.sh setup --token-stdin` 从标准输入读取。组件更新用 `cores.sh update`，证书续期用 `cert.sh renew`，内核参数调优用 `net.sh tune-sysctl`。这些脚本安装在 `/usr/local/lib/vps-sub-meter/`。
 
 ## 网页管理面板
 

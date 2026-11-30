@@ -258,10 +258,15 @@ case "$CMD" in
       echo 'Argo 连接器已使用已保存的 Token 启动。'
       exit 0
     fi
-    if [[ ${1:-} == --token-stdin ]]; then
-      IFS= read -r token
+    token=''
+    if [[ $# -eq 1 && $1 == --token-stdin ]]; then
+      IFS= read -r token || true
+    elif [[ $# -eq 0 && -t 0 ]]; then
+      IFS= read -rs -p 'Cloudflare Tunnel Token: ' token || true
+      printf '\n' >&2
     else
-      token=${1:?usage: argo.sh setup <tunnel-token>}
+      echo '请用 argo.sh setup 交互输入 Token，或通过 setup --token-stdin 从标准输入读取。' >&2
+      exit 2
     fi
     [[ -n $token ]] || { echo 'Cloudflare Tunnel Token 不能为空' >&2; exit 2; }
     install_cloudflared
@@ -298,7 +303,7 @@ case "$CMD" in
     fi
     ;;
   *)
-    echo "用法: $0 {setup <token>|setup --token-stdin|setup --reuse-token|refresh [--require-token]|check|disable}" >&2
+    echo "用法: $0 {setup [--token-stdin|--reuse-token]|refresh [--require-token]|check|disable}" >&2
     exit 2
     ;;
 esac
