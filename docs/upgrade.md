@@ -23,8 +23,8 @@
 # 1. 仅检测环境（只读，不改动系统）
 sudo bash upgrade.sh --check
 
-# 2. 使用已签名的官方 Release 在线升级
-curl -fsSL https://github.com/xiaolingxiaoying/vps-sub-meter/releases/latest/download/upgrade.sh | sudo bash
+# 2. 从可信来源取得带发布公钥的官方 Release upgrade.sh 后执行
+sudo bash ./upgrade.sh
 
 # 3. 无预编译 Release 时直接从指定分支源码构建升级
 curl -fsSL https://raw.githubusercontent.com/xiaolingxiaoying/vps-sub-meter/dev/scripts/upgrade.sh | sudo bash -s -- --from-source --branch dev

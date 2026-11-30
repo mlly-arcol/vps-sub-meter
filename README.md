@@ -42,12 +42,12 @@ curl -fsSL https://github.com/xiaolingxiaoying/vps-sub-meter/releases/latest/dow
 
 ```bash
 # 先检查当前环境与迁移计划（只读，不做任何改动）
-curl -fsSL https://raw.githubusercontent.com/xiaolingxiaoying/vps-sub-meter/dev/scripts/upgrade.sh | sudo bash -s -- --check
+sudo bash ./scripts/upgrade.sh --check
 ```
 
 ```bash
-# 执行平滑升级（自动优先使用已签名 Release；无预编译产物时自动从源码编译）
-curl -fsSL https://raw.githubusercontent.com/xiaolingxiaoying/vps-sub-meter/dev/scripts/upgrade.sh | sudo bash
+# 使用已安装且带发布公钥的升级脚本
+sudo /usr/local/lib/vps-sub-meter/upgrade.sh
 ```
 
 详见 [升级指南](docs/upgrade.md)。

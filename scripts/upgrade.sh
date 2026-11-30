@@ -480,7 +480,8 @@ print("\x1f".join(str(x).replace("\x1f", " ") for x in [
   echo "  本次仅执行只读检查，未修改任何文件或运行中的服务。"
   echo ""
   echo "  执行升级："
-  echo "    curl -fsSL https://raw.githubusercontent.com/${REPO_SLUG}/dev/scripts/upgrade.sh | sudo bash"
+  echo "    sudo /usr/local/lib/vps-sub-meter/upgrade.sh"
+  echo "  历史版本请从官方 Release 获取带发布公钥的 upgrade.sh，再在本地执行。"
   echo ""
 }
 
@@ -491,6 +492,12 @@ fi
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
   run_upgrade_check
   exit 0
+fi
+
+# Default upgrade MUST use signed precompiled release artifacts; source builds require explicit --from-source.
+if [[ -z "$LOCAL_DIR" && "$FROM_SOURCE" -eq 0 && "$VSM_PUBLIC_KEY_PEM" == @* ]]; then
+  echo "此升级脚本未嵌入发布公钥，无法验证 Release 工件。请使用可信来源的 Release 升级脚本，或显式附加 --from-source。" >&2
+  exit 2
 fi
 
 if [[ "${EUID}" -ne 0 ]]; then
@@ -512,25 +519,6 @@ EXISTING_GEN=$(detect_local_generation)
 if [[ "$EXISTING_GEN" == "none" ]]; then
   echo "未检测到任何历史或现行部署（/etc/vps-sub-meter、/etc/sbctl 或 /etc/sub-srv）。请使用 install.sh 全新安装。" >&2
   exit 3
-fi
-
-# Default upgrade MUST use signed precompiled release artifacts; source builds require explicit --from-source.
-if [[ -z "$LOCAL_DIR" && "$FROM_SOURCE" -eq 0 && "$VSM_PUBLIC_KEY_PEM" == @* ]]; then
-  release_url=${VSM_RELEASE_UPGRADE_URL:-"https://github.com/${REPO_SLUG}/releases/latest/download/upgrade.sh"}
-  tmp_dl=$(mktemp -d)
-  if curl -fsSL --proto '=https' --connect-timeout 8 --max-time 30 \
-      -o "$tmp_dl/upgrade.sh" "$release_url" 2>/dev/null \
-      && grep -q 'BEGIN PUBLIC KEY' "$tmp_dl/upgrade.sh"; then
-    pass_flags=()
-    [[ "$FORCE_TEMPLATES" -eq 1 ]] && pass_flags+=(--force-templates)
-    [[ "$RELEASE_ONLY" -eq 1 ]] && pass_flags+=(--release-only)
-    bash "$tmp_dl/upgrade.sh" "${pass_flags[@]}"
-    rm -rf "$tmp_dl"
-    exit 0
-  fi
-  rm -rf "$tmp_dl"
-  echo "未获取到已签名的 Release 升级脚本，已中止升级（现网未做任何改动）；如需源码构建请显式附加 --from-source。" >&2
-  exit 2
 fi
 
 apt-get update -qq

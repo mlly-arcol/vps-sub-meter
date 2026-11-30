@@ -225,32 +225,26 @@ esac""",
         self.assertLess(prep_idx, tar_idx)
         self.assertLess(tar_idx, manifest_idx)
 
-    def test_upgrade_without_release_aborts_without_cargo_fallback(self):
+    def test_release_upgrade_without_key_stops_before_download_or_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fake_bin = root / "bin"
             fake_bin.mkdir(parents=True)
-            marker = root / "cargo-ran"
-            (fake_bin / "cargo").write_text(
-                f"#!/usr/bin/env bash\ntouch '{to_bash_path(marker)}'\nexit 99\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            (fake_bin / "curl").write_text(
-                "#!/usr/bin/env bash\nexit 22\n",
-                encoding="utf-8",
-                newline="\n",
-            )
+            marker = root / "unexpected-command-ran"
+            for executable in ("curl", "cargo", "apt-get"):
+                stub = fake_bin / executable
+                stub.write_text(
+                    f"#!/usr/bin/env bash\ntouch '{to_bash_path(marker)}'\nexit 99\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                stub.chmod(0o755)
             upgrade_sh = to_bash_path(REPO_ROOT / "scripts/upgrade.sh")
             res = run_bash(
-                f"""
-                chmod +x '{to_bash_path(fake_bin)}/cargo' '{to_bash_path(fake_bin)}/curl'
-                export PATH='{to_bash_path(fake_bin)}':"$PATH"
-                bash '{upgrade_sh}' --check >/dev/null 2>&1 || true
-                ! grep -q 'FROM_SOURCE=1' <(sed -n '/Default upgrade MUST use/,/^fi$/p' '{upgrade_sh}')
-                """,
+                f"PATH='{to_bash_path(fake_bin)}':$PATH bash '{upgrade_sh}' --release-only",
             )
-            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertIn("未嵌入发布公钥", res.stderr)
             self.assertFalse(marker.exists())
 
     def test_net_sh_selective_sysctl_tune_and_safe_restore(self):
