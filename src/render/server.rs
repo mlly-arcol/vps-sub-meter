@@ -7,6 +7,23 @@ use crate::secrets::Secrets;
 
 use super::{CertPaths, CompileError};
 
+const XRAY_BLOCKED_IPS: &[&str] = &[
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "224.0.0.0/4",
+    "::/128",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+];
+
 pub const ANYTLS_PADDING_SCHEME: &[&str] = &[
     "stop=8",
     "0=30-30",
@@ -34,7 +51,12 @@ pub fn compile_xray_server(
         json!({
             "tag": "direct",
             "protocol": "freedom",
-            "settings": { "domainStrategy": if config.ipv4_only { "ForceIPv4" } else { "AsIs" } }
+            "settings": {
+                "finalRules": [{ "action": "block", "ip": XRAY_BLOCKED_IPS }]
+            },
+            "streamSettings": {
+                "sockopt": { "domainStrategy": if config.ipv4_only { "ForceIPv4" } else { "ForceIP" } }
+            }
         }),
         json!({ "tag": "block", "protocol": "blackhole" }),
     ];
@@ -115,11 +137,6 @@ pub fn compile_xray_server(
                     "shortIds": [s.short_id],
                     "mldsa65Seed": s.mldsa65_seed
                 }
-            },
-            "sniffing": {
-                "enabled": true,
-                "destOverride": ["http", "tls", "quic"],
-                "routeOnly": true
             }
         }));
     }
@@ -153,11 +170,6 @@ pub fn compile_xray_server(
                     "host": sni,
                     "mode": "auto"
                 }
-            },
-            "sniffing": {
-                "enabled": true,
-                "destOverride": ["http", "tls", "quic"],
-                "routeOnly": true
             }
         }));
     }
@@ -175,21 +187,11 @@ pub fn compile_xray_server(
         }
     }
 
-    // Anti-SSRF block rule MUST come AFTER sni-demux-443 rules!
+    // The demux needs SNI sniffing, while the proxy inbounds route using the
+    // original destination. Apply the block after the demux's loopback rules.
     rules.push(json!({
         "type": "field",
-        "ip": [
-            "127.0.0.0/8",
-            "10.0.0.0/8",
-            "172.16.0.0/12",
-            "192.168.0.0/16",
-            "169.254.0.0/16",
-            "100.64.0.0/10",
-            "198.18.0.0/15",
-            "::1/128",
-            "fc00::/7",
-            "fe80::/10"
-        ],
+        "ip": XRAY_BLOCKED_IPS,
         "outboundTag": "block"
     }));
 
@@ -198,10 +200,14 @@ pub fn compile_xray_server(
             "loglevel": "warning",
             "access": "none"
         },
+        "dns": {
+            "servers": ["localhost"],
+            "queryStrategy": if config.ipv4_only { "UseIPv4" } else { "UseIP" }
+        },
         "inbounds": inbounds,
         "outbounds": outbounds,
         "routing": {
-            "domainStrategy": "AsIs",
+            "domainStrategy": "IPOnDemand",
             "rules": rules
         }
     });
@@ -436,6 +442,26 @@ mod tests {
             "to-reality-local"
         );
         assert_eq!(xray["routing"]["rules"][2]["outboundTag"], "block");
+        assert_eq!(xray["routing"]["domainStrategy"], "IPOnDemand");
+        assert_eq!(xray["dns"]["servers"][0], "localhost");
+        assert_eq!(xray["dns"]["queryStrategy"], "UseIPv4");
+        assert_eq!(
+            xray["outbounds"][0]["streamSettings"]["sockopt"]["domainStrategy"],
+            "ForceIPv4"
+        );
+        assert_eq!(
+            xray["routing"]["rules"][2]["ip"],
+            xray["outbounds"][0]["settings"]["finalRules"][0]["ip"]
+        );
+        assert_eq!(xray["inbounds"][0]["sniffing"]["enabled"], true);
+        assert!(
+            xray["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .skip(1)
+                .all(|inbound| inbound.get("sniffing").is_none())
+        );
 
         let sb: Value = serde_json::from_str(compiled.singbox_server.as_deref().unwrap()).unwrap();
         assert_eq!(sb["inbounds"].as_array().unwrap().len(), 3);
@@ -455,6 +481,12 @@ mod tests {
 
         cfg.ipv4_only = false;
         let dual_stack = compile_all(dir.path(), &cfg, &sec).unwrap();
+        let xray: Value = serde_json::from_str(dual_stack.xray_server.as_deref().unwrap()).unwrap();
+        assert_eq!(xray["dns"]["queryStrategy"], "UseIP");
+        assert_eq!(
+            xray["outbounds"][0]["streamSettings"]["sockopt"]["domainStrategy"],
+            "ForceIP"
+        );
         let sb: Value =
             serde_json::from_str(dual_stack.singbox_server.as_deref().unwrap()).unwrap();
         assert_eq!(sb["route"]["rules"][0]["action"], "resolve");
