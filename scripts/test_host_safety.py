@@ -141,6 +141,29 @@ else:
 
 
 class HostSafetyTests(unittest.TestCase):
+    def test_argo_setup_rejects_unverified_cloudflared_before_installing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            stubs = {
+                "dpkg": "echo amd64",
+                "curl": 'while [ "$1" != -o ]; do shift; done\nprintf %s fixture > "$2"',
+            }
+            for name, body in stubs.items():
+                stub = fake_bin / name
+                stub.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8", newline="\n")
+                stub.chmod(0o755)
+
+            result = run_bash(
+                f"PATH='{to_bash_path(fake_bin)}':$PATH VSM_ROOT='{to_bash_path(root)}' "
+                f"bash '{to_bash_path(REPO_ROOT / 'scripts/argo.sh')}' setup --token-stdin <<<'fixture'"
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("SHA-256 校验失败", result.stderr)
+            managed_dir = root / "usr/local/lib/vps-sub-meter/bin"
+            self.assertEqual(list(managed_dir.glob("cloudflared*")), [])
+
     def test_argo_subscription_probe_passes_private_urls_on_stdin(self):
         if run_bash("command -v jq >/dev/null").returncode != 0:
             self.skipTest("jq is required for the Argo check")

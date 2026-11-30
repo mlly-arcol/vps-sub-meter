@@ -72,23 +72,30 @@ resolve_cloudflared() {
   return 1
 }
 
-install_cloudflared() {
+install_cloudflared() (
   if resolve_cloudflared >/dev/null 2>&1; then
     return 0
   fi
+  local version=2026.11.2 arch digest candidate
   case "$(dpkg --print-architecture)" in
-    amd64) arch="amd64" ;;
-    arm64) arch="arm64" ;;
-    *) echo "不支持的架构" >&2; exit 2 ;;
+    amd64) arch=amd64; digest=56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf ;;
+    arm64) arch=arm64; digest=04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281 ;;
+    *) echo "不支持的架构" >&2; return 2 ;;
   esac
-  mkdir -p "$(dirname "$MANAGED_CF")"
-  curl -fsSL --proto '=https' --retry 3 \
-    -o "${MANAGED_CF}.new" \
-    "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${arch}"
-  chmod 0755 "${MANAGED_CF}.new"
-  mv -f "${MANAGED_CF}.new" "$MANAGED_CF"
+  mkdir -p "$(dirname "$MANAGED_CF")" || return
+  candidate=$(mktemp "${MANAGED_CF}.XXXXXX") || return
+  trap 'rm -f -- "$candidate"' EXIT
+  curl --disable -fsSL --proto '=https' --retry 3 \
+    -o "$candidate" \
+    "https://github.com/cloudflare/cloudflared/releases/download/${version}/cloudflared-linux-${arch}" || return
+  if ! printf '%s  %s\n' "$digest" "$candidate" | sha256sum --check --status; then
+    echo "cloudflared 安装包 SHA-256 校验失败" >&2
+    return 2
+  fi
+  chmod 0755 "$candidate" || return
+  mv -fT -- "$candidate" "$MANAGED_CF" || return
   record_cloudflared_state "managed" "/usr/local/lib/vps-sub-meter/bin/cloudflared"
-}
+)
 
 render_ingress() {
   local config=$1 secrets=$2
