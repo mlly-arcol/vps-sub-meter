@@ -261,7 +261,9 @@ esac""",
                 f"""
                 cd '{to_bash_path(work)}'
                 git init --quiet
-                git -c user.name=Fixture -c user.email=fixture@example.com commit --quiet --allow-empty -m first
+                printf '%s\\n' '[package]' 'version = "1.0.0"' > Cargo.toml
+                git add Cargo.toml
+                git -c user.name=Fixture -c user.email=fixture@example.com commit --quiet -m first
                 git -c user.name=Fixture -c user.email=fixture@example.com tag -a v1.0.0 -m release
                 export INPUT_TAG=v1.0.0 PUBLIC_KEY_HEX=fixture DEV_PUBLIC_KEY_HEX=dev
                 export GITHUB_OUTPUT="$PWD/outputs"
@@ -275,6 +277,66 @@ esac""",
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("release tag must point to the workflow commit", result.stderr)
+
+    def test_online_release_rejects_versions_below_the_installed_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            installed = Path(tmp) / "vps-sub-meter"
+            installed.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "vps-sub-meter 2.3.2"\n', encoding="utf-8", newline="\n"
+            )
+            installed.chmod(0o755)
+            version_check = to_bash_path(REPO_ROOT / "scripts/release-version.sh")
+            installed_b = to_bash_path(installed)
+            result = run_bash(
+                f"""
+                source '{version_check}'
+                check_release_version 2.3.2 '{installed_b}'
+                check_release_version 2.4.0-rc.1 '{installed_b}'
+                if check_release_version 2.3.1 '{installed_b}'; then exit 1; fi
+                if check_release_version 2.3.2-rc.1 '{installed_b}'; then exit 1; fi
+                release_version_at_least 2.3.2-rc.10 2.3.2-rc.2
+                if release_version_at_least 2.3.2-alpha10 2.3.2-alpha2; then exit 1; fi
+                """,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stderr.count("拒绝在线降级"), 2)
+
+    def test_signed_older_installer_manifest_is_rejected_before_payload_download(self):
+        if run_bash("command -v jq >/dev/null").returncode != 0:
+            self.skipTest("jq is required for the signed installer test")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            installed = work / "root/usr/local/bin/vps-sub-meter"
+            installed.parent.mkdir(parents=True)
+            installed.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "vps-sub-meter 2.3.2"\n', encoding="utf-8", newline="\n"
+            )
+            installed.chmod(0o755)
+            stubs = work / "bin"
+            stubs.mkdir()
+            curl = stubs / "curl"
+            curl.write_text(
+                '#!/bin/bash\ncase "${@: -1}" in\n'
+                '  https://fixture.example/manifest.json) cat manifest.json ;;\n'
+                '  *) touch payload-requested; exit 1 ;;\nesac\n', encoding="utf-8", newline="\n"
+            )
+            curl.chmod(0o755)
+            pack = to_bash_path(REPO_ROOT / "scripts/prepare-installer.py")
+            result = run_bash(
+                f"""
+                cd '{to_bash_path(work)}'
+                openssl genpkey -algorithm ED25519 -out fixture.pem
+                public_key=$(openssl pkey -in fixture.pem -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \\n')
+                VSM_RELEASE_PUBLIC_KEY_HEX="$public_key" python3 '{pack}' install.sh
+                printf '%s' '{{"schema":1,"vps_sub_meter":{{"url":"https://fixture.example/payload","version":"2.3.1"}}}}' > canonical.json
+                openssl pkeyutl -sign -inkey fixture.pem -rawin -in canonical.json -out fixture.sig
+                jq --arg sig "$(base64 -w0 fixture.sig)" '. + {{signature:$sig}}' canonical.json > manifest.json
+                PATH="$PWD/bin:$PATH" VSM_MANIFEST_URL=https://fixture.example/manifest.json bash install.sh --root "$PWD/root"
+                """,
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("拒绝在线降级", result.stderr)
+            self.assertFalse((work / "payload-requested").exists())
 
     def test_release_upgrade_without_key_stops_before_download_or_build(self):
         with tempfile.TemporaryDirectory() as tmp:

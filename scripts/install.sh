@@ -5,6 +5,7 @@ set -euo pipefail
 # vps-sub-meter bootstrap & local installer.
 # Signature placeholder replaced by prepare-installer.py in signed releases.
 VSM_PUBLIC_KEY_PEM='@VSM_RELEASE_PUBLIC_KEY_PEM@'
+# @VSM_RELEASE_VERSION_CHECK@
 
 red()   { echo -e "\033[31m\033[01m$*\033[0m"; }
 green() { echo -e "\033[32m\033[01m$*\033[0m"; }
@@ -348,6 +349,9 @@ fi
 
 schema=$(jq -er '.schema' "$work_dir/manifest.json")
 [[ "$schema" == 1 ]] || { echo "不支持的 manifest schema: $schema" >&2; exit 2; }
+
+release_version=$(jq -er '.vps_sub_meter.version | strings' "$work_dir/manifest.json")
+check_release_version "$release_version" "${prefix}/usr/local/bin/vps-sub-meter"
 
 bin_url=$(jq -er '.vps_sub_meter.url' "$work_dir/manifest.json")
 bin_sha=$(jq -er '.vps_sub_meter.sha256' "$work_dir/manifest.json")

@@ -9,6 +9,7 @@ set -euo pipefail
 #
 # Signature placeholder replaced by prepare-installer.py in signed releases.
 VSM_PUBLIC_KEY_PEM='@VSM_RELEASE_PUBLIC_KEY_PEM@'
+# @VSM_RELEASE_VERSION_CHECK@
 REPO_SLUG="xiaolingxiaoying/vps-sub-meter"
 
 usage() {
@@ -569,6 +570,9 @@ else
 
   schema=$(jq -er '.schema' "$WORK_DIR/manifest.json")
   [[ "$schema" == 1 ]] || { echo "不支持的 manifest schema: $schema" >&2; exit 2; }
+
+  release_version=$(jq -er '.vps_sub_meter.version | strings' "$WORK_DIR/manifest.json")
+  check_release_version "$release_version" /usr/local/bin/vps-sub-meter
 
   bin_url=$(jq -er '.vps_sub_meter.url' "$WORK_DIR/manifest.json")
   bin_sha=$(jq -er '.vps_sub_meter.sha256' "$WORK_DIR/manifest.json")

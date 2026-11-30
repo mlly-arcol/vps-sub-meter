@@ -49,6 +49,15 @@ jobs:
             echo "release tag must point to the workflow commit" >&2
             exit 1
           fi
+          package_version=$(awk -F'"' '
+            /^\[package\]$/ { package = 1; next }
+            /^\[/ { package = 0 }
+            package && /^[[:space:]]*version[[:space:]]*=/ { print $2; exit }
+          ' Cargo.toml)
+          if [[ -z "$package_version" || "$tag" != "v$package_version" ]]; then
+            echo "release tag must match the package version" >&2
+            exit 1
+          fi
           [ -n "${PUBLIC_KEY_HEX:-}" ] || { echo "missing release public key var" >&2; exit 1; }
           [ "$PUBLIC_KEY_HEX" != "$DEV_PUBLIC_KEY_HEX" ] || { echo "dev public key forbidden" >&2; exit 1; }
           printf 'tag=%s\ncommit=%s\n' "$tag" "$commit" >> "$GITHUB_OUTPUT"

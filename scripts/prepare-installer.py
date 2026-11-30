@@ -20,7 +20,10 @@ def render(public_hex: str, template_path: Path | None = None) -> str:
     )
     src = template_path or Path(__file__).with_name("install.sh")
     template = src.read_text(encoding="utf-8")
-    return template.replace("@VSM_RELEASE_PUBLIC_KEY_PEM@", pem)
+    release_check = Path(__file__).with_name("release-version.sh").read_text(encoding="utf-8")
+    return template.replace("@VSM_RELEASE_PUBLIC_KEY_PEM@", pem).replace(
+        "# @VSM_RELEASE_VERSION_CHECK@", release_check.rstrip()
+    )
 
 
 if __name__ == "__main__":

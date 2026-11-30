@@ -35,6 +35,8 @@ sudo bash /usr/local/lib/vps-sub-meter/upgrade.sh --force-templates
 
 > 已安装的部署可直接执行 `sudo /usr/local/lib/vps-sub-meter/upgrade.sh`。升级会把 `ly` 切换到随包提供的 Bash 菜单，`vsm` 专注命令行控制；v2.0+ 就地升级不再默认安装 `certbot` / `python3`（仅在从 `sub-srv` / `sbctl` 迁移时按需安装 `python3`）。
 
+在线安装和升级会拒绝低于已安装版本的签名清单。需要回退时，按下文恢复备份或使用可信的本地构建目录。
+
 ## 四、与现有 HTTPS 网站共用主机
 
 在 `ly` 的域名菜单或面板的「域名与 HTTPS」中选外部证书，输入已有证书及私钥的绝对路径。为订阅选一个空闲的 HTTPS 端口，例如 8443。若网站占用 443，也为 REALITY 等启用的节点选择空闲端口。确认前查看部署预览，应用后用 `vsm sub` 获取带新端口的订阅链接和二维码。
