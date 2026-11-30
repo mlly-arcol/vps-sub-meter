@@ -136,6 +136,28 @@ def gen_expired_cert(work: Path, cert_out: Path, key_out: Path, san_dns: str) ->
 
 
 class CertValidationTests(unittest.TestCase):
+    def test_acme_bootstrap_rejects_unverified_archive_before_extracting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            stubs = {
+                "curl": 'while [ "$1" != -o ]; do shift; done\nprintf %s fixture > "$2"',
+                "tar": 'touch "$VSM_ROOT/tar-ran"',
+            }
+            for name, body in stubs.items():
+                stub = fake_bin / name
+                stub.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8", newline="\n")
+                stub.chmod(0o755)
+
+            result = run_bash(
+                f"PATH='{to_bash_path(fake_bin)}':$PATH VSM_ROOT='{to_bash_path(root)}' "
+                f"bash '{to_bash_path(REPO_ROOT / 'scripts/cert.sh')}' issue sub.example.com"
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("SHA-256 校验失败", result.stderr)
+            self.assertFalse((root / "tar-ran").exists())
+
     def test_validate_pair_and_import_external_strict_checks(self) -> None:
         cert_sh = to_bash_path(REPO_ROOT / "scripts" / "cert.sh")
         with tempfile.TemporaryDirectory() as td:

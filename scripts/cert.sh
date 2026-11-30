@@ -63,31 +63,34 @@ ensure_webroot_dir() {
   done
 }
 
-ensure_acme_sh() {
+ensure_acme_sh() (
   local email=${1:-}
   if [[ -x "$ACME_SH" ]]; then
     return 0
   fi
-  local work src
-  work=$(mktemp -d)
-  trap 'rm -rf "$work"' RETURN
-  echo "正在安装纯 Shell ACME 客户端 (acme.sh) ..."
-  curl -fsSL --proto '=https' --retry 3 \
+  # acme.sh 3.1.7, pinned to the commit referenced by its verified release tag.
+  local commit=5567d7fe7298fd37aca53194885ba444c6678669
+  local digest=22ca219a96d643910f79d2888d735a444672e5bc0179d3eb6142f0642a9682dc
+  local work
+  work=$(mktemp -d) || return
+  trap 'rm -rf -- "$work"' EXIT
+  echo "正在安装纯 Shell ACME 客户端 (acme.sh 3.1.7) ..."
+  curl --disable -fsSL --proto '=https' --retry 3 \
     -o "$work/acme.tar.gz" \
-    "https://github.com/acmesh-official/acme.sh/archive/refs/heads/master.tar.gz"
-  tar -xzf "$work/acme.tar.gz" -C "$work"
-  src=$(find "$work" -maxdepth 1 -mindepth 1 -type d | head -n1)
-  [[ -n "$src" && -f "$src/acme.sh" ]] || { echo "acme.sh 安装包解压失败" >&2; exit 2; }
+    "https://codeload.github.com/acmesh-official/acme.sh/tar.gz/$commit" || return
+  if ! printf '%s  %s\n' "$digest" "$work/acme.tar.gz" | sha256sum --check --status; then
+    echo "acme.sh 安装包 SHA-256 校验失败" >&2
+    return 2
+  fi
+  tar -xzf "$work/acme.tar.gz" -C "$work" || return
   local extra=()
   if [[ -n "$email" ]]; then
     extra=(--accountemail "$email")
   fi
-  (
-    cd "$src"
-    sh ./acme.sh --install --home "$ACME_SH_HOME" "${extra[@]}" >/dev/null
-  )
+  cd "$work/acme.sh-$commit" || return
+  sh ./acme.sh --install --home "$ACME_SH_HOME" "${extra[@]}" >/dev/null || return
   "$ACME_SH" --set-default-ca --server letsencrypt >/dev/null
-}
+)
 
 fix_perms_only() {
   local domain=${1:?missing domain}
@@ -580,7 +583,7 @@ run_acme_issue() {
   local domain=${1:?missing domain}
   local email=${2:-}
   ensure_webroot_dir || return
-  ensure_acme_sh "$email"
+  ensure_acme_sh "$email" || return
   local mode_args=(--standalone)
   if should_use_webroot; then
     mode_args=(--webroot "$WEBROOT")
