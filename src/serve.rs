@@ -25,7 +25,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::config::{Config, pct};
 use crate::qr;
 use crate::render::ARTIFACT_FORMATS;
-use crate::store::{self, GenerationMeta, SERVE_AUTH_REL, ServeAuth};
+use crate::store::{self, GenerationMeta};
 use crate::traffic::{self, TrafficSnapshot};
 
 const INDEX_HTML_TEMPLATE: &str = include_str!("../templates/index.html");
@@ -84,7 +84,6 @@ struct AppState {
     kind: ListenerKind,
     budget: Arc<Mutex<IpBudget>>,
     config_cache: Arc<FileCache<Config>>,
-    auth_cache: Arc<FileCache<ServeAuth>>,
 }
 
 impl AppState {
@@ -94,7 +93,6 @@ impl AppState {
             kind,
             budget,
             config_cache: Arc::new(FileCache::new()),
-            auth_cache: Arc::new(FileCache::new()),
         }
     }
 }
@@ -719,12 +717,9 @@ fn route_request(
     else {
         return plain_status(StatusCode::SERVICE_UNAVAILABLE, b"Service Unavailable\n");
     };
-    let Some(auth) = state
-        .auth_cache
-        .get_or_load(&state.root.join(SERVE_AUTH_REL), || {
-            store::read_serve_auth(&state.root)
-        })
-    else {
+    // Token rotation can replace this file with an equal-length version whose
+    // mtime is unchanged on filesystems with coarse timestamp resolution.
+    let Ok(auth) = store::read_serve_auth(&state.root) else {
         return plain_status(StatusCode::SERVICE_UNAVAILABLE, b"Service Unavailable\n");
     };
 
@@ -1337,6 +1332,28 @@ mod tests {
             None,
         );
         assert_eq!(post.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let rotated_token = crate::secrets::random_urlsafe(32).unwrap();
+        apply::update_tokens(dir.path(), |tokens| {
+            tokens[0].token = rotated_token.clone();
+            Ok(())
+        })
+        .unwrap();
+        for state in [&direct_state, &argo_state] {
+            for (token, expected) in [
+                (token, StatusCode::NOT_FOUND),
+                (rotated_token.as_str(), StatusCode::OK),
+            ] {
+                let response = route_request(
+                    &Method::GET,
+                    &format!("/sub/{token}/clash.yaml"),
+                    None,
+                    state,
+                    None,
+                );
+                assert_eq!(response.status(), expected);
+            }
+        }
     }
 
     #[test]
