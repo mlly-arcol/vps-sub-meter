@@ -71,6 +71,33 @@ pub fn read_no_follow(path: &Path) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+pub(crate) fn read_runtime_state(path: &Path) -> io::Result<Vec<u8>> {
+    const MAX_BYTES: u64 = 16 * 1024;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "运行状态必须是普通文件",
+        ));
+    }
+    let mut contents = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut contents)?;
+    if contents.len() as u64 > MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "运行状态文件过大",
+        ));
+    }
+    Ok(contents)
+}
+
 pub fn read_to_string_no_follow(path: &Path) -> io::Result<String> {
     let bytes = read_no_follow(path)?;
     String::from_utf8(bytes)
@@ -157,10 +184,17 @@ pub fn open_lock(dir: &Path) -> io::Result<File> {
     opts.read(true).write(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        if dir == Path::new("/var/lib/vps-sub-meter") {
+            let metadata = fs::symlink_metadata(dir)?;
+            if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "状态目录权限不安全，请通过安装器升级",
+                ));
+            }
+        }
         opts.custom_flags(libc::O_NOFOLLOW);
-        // Linux protected_regular rejects O_CREAT for another user's existing
-        // lock in the sticky state directory, even when root opens it.
         let file = match opts.open(&lock_path) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 match opts.clone().create_new(true).mode(0o600).open(&lock_path) {
@@ -172,7 +206,6 @@ pub fn open_lock(dir: &Path) -> io::Result<File> {
             }
             result => result?,
         };
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
         Ok(file)
     }
     #[cfg(not(unix))]

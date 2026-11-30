@@ -321,7 +321,7 @@ impl HostOps for LiveHostOps {
             let active = self.is_active("vps-sub-meter.service");
             let current_pid = self.main_pid("vps-sub-meter.service");
             let pid_fresh = !restarted || old_pid.is_none() || current_pid != old_pid;
-            let ready_ok = store::read_no_follow(&ready_path)
+            let ready_ok = store::read_runtime_state(&ready_path)
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<ServeReady>(&bytes).ok())
                 .is_some_and(|ready| {
@@ -1344,16 +1344,6 @@ fn fix_live_permissions(gen_dir: &Path) {
     store::chown_name(
         Path::new("/var/lib/vps-sub-meter/cert-renew-status.json"),
         Some("root"),
-        Some("vps-sub-meter"),
-    );
-    store::chown_name(
-        Path::new("/var/lib/vps-sub-meter/traffic-state.json"),
-        Some("vps-sub-meter"),
-        Some("vps-sub-meter"),
-    );
-    store::chown_name(
-        Path::new("/var/lib/vps-sub-meter/.operation.lock"),
-        Some("vps-sub-meter"),
         Some("vps-sub-meter"),
     );
     store::chown_tree(

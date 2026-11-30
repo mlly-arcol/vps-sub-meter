@@ -27,8 +27,10 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -282,17 +284,19 @@ def write_atomic(
     path: Path, data: bytes, mode: int, uid: int | None = None, gid: int | None = None
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    tmp = Path(name)
     try:
-        os.write(fd, data)
-        os.fsync(fd)
+        with os.fdopen(fd, "wb") as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        if uid is not None and gid is not None and is_root() and hasattr(os, "chown"):
+            os.chown(path, uid, gid, follow_symlinks=False)
     finally:
-        os.close(fd)
-    if uid is not None and gid is not None and is_root() and hasattr(os, "chown"):
-        os.chown(tmp, uid, gid)
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+        tmp.unlink(missing_ok=True)
 
 
 def live_ids(root: Path) -> tuple[tuple[int, int] | None, int | None]:
@@ -960,13 +964,18 @@ def validate_staged_artifacts(stage_dir: Path) -> None:
             raise ValueError(f"staged traffic-state.json missing {req}")
 
 
-def valid_json_file(path: Path, required_keys: tuple[str, ...]) -> bool:
-    if not path.is_file():
-        return False
+def valid_json_file(path: Path, required_keys: tuple[str, ...], max_bytes: int = -1) -> bool:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                return False
+            contents = source.read(max_bytes + 1 if max_bytes >= 0 else -1)
+        if max_bytes >= 0 and len(contents) > max_bytes:
+            return False
+        data = json.loads(contents)
         return isinstance(data, dict) and all(k in data for k in required_keys)
-    except Exception:
+    except (OSError, ValueError):
         return False
 
 
@@ -1066,9 +1075,9 @@ def commit_migration_plan(
     save_stage("secrets_written")
 
     # Stage 4: write traffic-state.json (never double-accumulate on retry)
-    tx_dest = root / "var/lib/vps-sub-meter/traffic-state.json"
+    tx_dest = root / "var/lib/vps-sub-meter/runtime/traffic-state.json"
     if "traffic_written" not in completed or not valid_json_file(
-        tx_dest, ("schema", "accumulated_rx", "accumulated_tx")
+        tx_dest, ("schema", "accumulated_rx", "accumulated_tx"), max_bytes=16 * 1024
     ):
         write_atomic(
             tx_dest,

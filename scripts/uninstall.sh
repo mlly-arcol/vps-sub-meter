@@ -19,7 +19,7 @@ usage() {
 
 选项:
   -y, --yes         跳过交互确认
-  --keep-config     保留 /etc/vps-sub-meter 与 /var/lib/vps-sub-meter/traffic-state.json
+  --keep-config     保留 /etc/vps-sub-meter 与流量账本
                     （同时保留系统用户与用户组，且不创建备份）
   --keep-cores      保留所有已安装的代理内核及资产目录
   --no-backup       彻底卸载时不创建配置与账本备份包
@@ -86,7 +86,7 @@ print_summary() {
     echo "  - [保留] 未找到资源归属清单 host-state.json，保留全局 /usr/local/bin/{xray,sing-box,cloudflared} 与 /usr/local/share/xray"
   fi
   if [[ "$KEEP_CONFIG" -eq 1 ]]; then
-    echo "  - [保留] 配置与流量账本: /etc/vps-sub-meter 与 /var/lib/vps-sub-meter/traffic-state.json"
+    echo "  - [保留] /etc/vps-sub-meter 与流量账本"
   elif [[ "$NO_BACKUP" -eq 1 ]]; then
     echo "  - 移除配置与状态目录（按 --no-backup 跳过备份）"
   else
@@ -124,8 +124,11 @@ BACKUP_CREATED=""
 if [[ "$KEEP_CONFIG" -eq 0 && "$NO_BACKUP" -eq 0 ]]; then
   backup_rel_paths=()
   [[ -e "${prefix}/etc/vps-sub-meter" || -L "${prefix}/etc/vps-sub-meter" ]] && backup_rel_paths+=("etc/vps-sub-meter")
-  [[ -e "${prefix}/var/lib/vps-sub-meter/traffic-state.json" || -L "${prefix}/var/lib/vps-sub-meter/traffic-state.json" ]] \
-    && backup_rel_paths+=("var/lib/vps-sub-meter/traffic-state.json")
+  for ledger in var/lib/vps-sub-meter/{runtime/,}traffic-state.json; do
+    if [[ ! -L "${prefix}/$(dirname "$ledger")" && -f "${prefix}/$ledger" ]]; then
+      backup_rel_paths+=("$ledger")
+    fi
+  done
   if [[ ${#backup_rel_paths[@]} -gt 0 ]]; then
     mkdir -p "${prefix}/root"
     BACKUP_CREATED="${prefix}/root/vsm-uninstall-backup-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
@@ -237,6 +240,9 @@ fi
 
 # 8. 清理配置与状态目录
 if [[ "$KEEP_CONFIG" -eq 1 ]]; then
+  if [[ ! -L "${prefix}/var/lib/vps-sub-meter/runtime" ]]; then
+    rm -f "${prefix}/var/lib/vps-sub-meter/runtime/serve-ready.json"
+  fi
   rm -f "${prefix}/var/lib/vps-sub-meter/current.json" \
         "${prefix}/var/lib/vps-sub-meter/serve-auth.json" \
         "${prefix}/var/lib/vps-sub-meter/cert-renew-status.json" \
@@ -270,7 +276,7 @@ fi
 
 echo "vps-sub-meter 卸载完成。"
 if [[ "$KEEP_CONFIG" -eq 1 ]]; then
-  echo "已按 --keep-config 保留配置与流量账本（/etc/vps-sub-meter、/var/lib/vps-sub-meter/traffic-state.json）。"
+  echo "已按 --keep-config 保留 /etc/vps-sub-meter 与流量账本。"
 fi
 if [[ "$KEEP_CORES" -eq 1 ]]; then
   echo "已按 --keep-cores 保留代理内核。"

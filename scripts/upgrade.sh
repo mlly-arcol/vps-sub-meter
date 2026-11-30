@@ -57,7 +57,7 @@ detect_local_generation() {
   local prefix=${root%/}
   [[ "$root" == "/" ]] && prefix=""
   local mstate="${prefix}/var/lib/vps-sub-meter/migration-state.json"
-  if [[ -r "$mstate" ]]; then
+  if [[ -f "$mstate" && ! -L "$mstate" && -r "$mstate" ]]; then
     local stage="" src=""
     if command -v jq >/dev/null 2>&1; then
       stage=$(jq -r '.stage // empty' "$mstate" 2>/dev/null || true)

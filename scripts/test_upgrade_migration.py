@@ -65,7 +65,7 @@ class UpgradeAndMigrationTests(unittest.TestCase):
             self.assertEqual(len(sec["tokens"]), 1)
             self.assertEqual(sec["tokens"][0]["token"], "tok_v1_example_abcdef1234567890")
 
-            tx = json.loads((root / "var/lib/vps-sub-meter/traffic-state.json").read_text(encoding="utf-8"))
+            tx = json.loads((root / "var/lib/vps-sub-meter/runtime/traffic-state.json").read_text(encoding="utf-8"))
             self.assertEqual(tx["accumulated_rx"], 4000)
             self.assertEqual(tx["accumulated_tx"], 7000)
 
@@ -160,7 +160,7 @@ password = "tuic_pw_example"
             self.assertNotIn("revoked_old_token_1234567890", tok_vals)
             self.assertEqual(sec["vless_reality_pqc"]["x25519_private_key"], "priv_test_key")
 
-            tx = json.loads((root / "var/lib/vps-sub-meter/traffic-state.json").read_text(encoding="utf-8"))
+            tx = json.loads((root / "var/lib/vps-sub-meter/runtime/traffic-state.json").read_text(encoding="utf-8"))
             self.assertEqual(tx["accumulated_rx"], 11000)
             self.assertEqual(tx["accumulated_tx"], 21500)
 
@@ -313,21 +313,21 @@ short_id = "01020304"
             sec_path = root / "etc/vps-sub-meter/secrets.json"
             self.assertTrue(sec_path.is_file())
             sec_before = json.loads(sec_path.read_text(encoding="utf-8"))
-            self.assertFalse((root / "var/lib/vps-sub-meter/traffic-state.json").is_file())
+            self.assertFalse((root / "var/lib/vps-sub-meter/runtime/traffic-state.json").is_file())
 
             # 3) Resume to completion; secrets must remain identical and traffic written once
             res = run_migration(root, check_only=False)
             self.assertTrue(res["migrated"])
             sec_after = json.loads(sec_path.read_text(encoding="utf-8"))
             self.assertEqual(sec_before, sec_after)
-            tx1 = json.loads((root / "var/lib/vps-sub-meter/traffic-state.json").read_text(encoding="utf-8"))
+            tx1 = json.loads((root / "var/lib/vps-sub-meter/runtime/traffic-state.json").read_text(encoding="utf-8"))
             self.assertEqual(tx1["accumulated_rx"], 6000)
             self.assertEqual(tx1["accumulated_tx"], 11000)
 
             # 4) Running migration again is a no-op (stage=completed -> v2) and never double-counts
             res_twice = run_migration(root, check_only=False)
             self.assertEqual(res_twice, {"generation": "v2", "migrated": False})
-            tx2 = json.loads((root / "var/lib/vps-sub-meter/traffic-state.json").read_text(encoding="utf-8"))
+            tx2 = json.loads((root / "var/lib/vps-sub-meter/runtime/traffic-state.json").read_text(encoding="utf-8"))
             self.assertEqual(tx2, tx1)
 
     def test_verified_backup_fails_cleanly_and_protects_shared_caddy(self):

@@ -45,6 +45,88 @@ if [[ "$ROOT" == "/" ]]; then
 fi
 
 HOST_STATE="${prefix}/var/lib/vps-sub-meter/host-state.json"
+STATE_DIR="${prefix}/var/lib/vps-sub-meter"
+
+prepare_state_directory() {
+  local trusted_uid=$EUID path mode legacy_traffic="$STATE_DIR/traffic-state.json"
+  local runtime="$STATE_DIR/runtime" lock="$STATE_DIR/.operation.lock"
+
+  if [[ -L "$STATE_DIR" || ( -e "$STATE_DIR" && ! -d "$STATE_DIR" ) ]]; then
+    echo "拒绝使用不安全的状态目录：$STATE_DIR" >&2
+    return 2
+  fi
+  mkdir -p "$STATE_DIR"
+  if [[ "$ROOT" == / ]]; then
+    if [[ $(stat -c %u -- "$STATE_DIR") != "$trusted_uid" ]]; then
+      echo "状态目录必须由 root 所有：$STATE_DIR" >&2
+      return 2
+    fi
+    chmod 0755 "$STATE_DIR"
+  fi
+
+  # Verify the existing privileged state after revoking the daemon's write access.
+  for path in "$STATE_DIR"/{generations,certificates,.migration-stage,acme-webroot} "$runtime"; do
+    if [[ -L "$path" || ( -e "$path" && ! -d "$path" ) ]]; then
+      echo "拒绝使用不安全的状态目录：$path" >&2
+      return 2
+    fi
+    if [[ "$ROOT" == / && -d "$path" && "$path" != "$STATE_DIR/acme-webroot" ]]; then
+      mode=$(stat -c %a -- "$path")
+      if [[ $(stat -c %u -- "$path") != "$trusted_uid" ]] ||
+         [[ "$path" != "$runtime" && $((8#$mode & 022)) != 0 ]]; then
+        echo "拒绝使用不安全的状态目录：$path" >&2
+        return 2
+      fi
+    fi
+  done
+  for path in "$HOST_STATE" "$STATE_DIR"/{current,serve-auth,cert-renew-status,migration-state}.json; do
+    if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ]]; then
+      echo "拒绝使用不安全的状态文件：$path" >&2
+      return 2
+    fi
+    if [[ "$ROOT" == / && -f "$path" ]]; then
+      mode=$(stat -c %a -- "$path")
+      if [[ $(stat -c %u -- "$path") != "$trusted_uid" || $((8#$mode & 022)) != 0 ]]; then
+        echo "拒绝使用不安全的状态文件：$path" >&2
+        return 2
+      fi
+    fi
+  done
+
+  mkdir -p "$runtime"
+  if [[ "$ROOT" == / ]]; then
+    chown root:vps-sub-meter "$runtime"
+    chmod 1770 "$runtime"
+  fi
+  if [[ -L "$legacy_traffic" || ( -e "$legacy_traffic" && ! -f "$legacy_traffic" ) ]]; then
+    echo "拒绝迁移不安全的流量账本：$legacy_traffic" >&2
+    return 2
+  fi
+  if [[ -f "$legacy_traffic" ]]; then
+    if [[ ! -e "$runtime/traffic-state.json" && ! -L "$runtime/traffic-state.json" ]]; then
+      if [[ "$ROOT" == / ]]; then
+        if [[ $(stat -c %h -- "$legacy_traffic") != 1 ]]; then
+          echo "拒绝迁移具有多个硬链接的流量账本：$legacy_traffic" >&2
+          return 2
+        fi
+        chown -h vps-sub-meter:vps-sub-meter "$legacy_traffic"
+      fi
+      mv -nT -- "$legacy_traffic" "$runtime/traffic-state.json"
+    fi
+  fi
+  if [[ "$ROOT" == / ]]; then
+    if [[ -L "$lock" || ( -e "$lock" && ! -f "$lock" ) ]] ||
+       [[ -e "$lock" && $(stat -c %h -- "$lock") != 1 ]]; then
+      echo "拒绝使用不安全的操作锁：$lock" >&2
+      return 2
+    fi
+    if [[ ! -e "$lock" ]]; then
+      (umask 077; set -o noclobber; : >"$lock")
+    fi
+    chown root:vps-sub-meter "$lock"
+    chmod 0660 "$lock"
+  fi
+}
 
 init_host_state() {
   mkdir -p "${prefix}/var/lib/vps-sub-meter"
@@ -118,6 +200,7 @@ ensure_accounts_and_dirs() {
     fi
   done
 
+  prepare_state_directory
   mkdir -p "${prefix}/etc/vps-sub-meter/templates" \
            "${prefix}/etc/vps-sub-meter/xray" \
            "${prefix}/etc/vps-sub-meter/sing-box" \
@@ -138,7 +221,6 @@ ensure_accounts_and_dirs() {
     chmod 0750 /etc/vps-sub-meter/sing-box
 
     chown root:vps-sub-meter /var/lib/vps-sub-meter /var/lib/vps-sub-meter/generations
-    chmod 0775 /var/lib/vps-sub-meter
     chmod 0750 /var/lib/vps-sub-meter/generations
     chown -R vps-sub-meter:vps-sub-meter /var/lib/vps-sub-meter/acme-webroot
     chmod 0755 /var/lib/vps-sub-meter/acme-webroot /var/lib/vps-sub-meter/acme-webroot/.well-known

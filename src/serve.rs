@@ -213,7 +213,7 @@ enum LoopMode {
     },
 }
 
-pub const SERVE_READY_REL: &str = "var/lib/vps-sub-meter/serve-ready.json";
+pub const SERVE_READY_REL: &str = "var/lib/vps-sub-meter/runtime/serve-ready.json";
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ServeReady {

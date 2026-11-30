@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use crate::config::{Config, ConfigError, TrafficConfig, VAR_DIR};
 use crate::store;
 
-pub const TRAFFIC_REL: &str = "var/lib/vps-sub-meter/traffic-state.json";
+pub const TRAFFIC_REL: &str = "var/lib/vps-sub-meter/runtime/traffic-state.json";
 
 #[derive(Debug, thiserror::Error)]
 pub enum TrafficError {
@@ -167,7 +167,7 @@ fn resolve_local_datetime(
 }
 
 pub fn load_state(root: &Path) -> Result<Option<TrafficState>, TrafficError> {
-    match store::read_no_follow(&state_path(root)) {
+    match store::read_runtime_state(&state_path(root)) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|e| TrafficError::Parse(e.to_string())),

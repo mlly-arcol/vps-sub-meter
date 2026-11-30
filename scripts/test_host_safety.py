@@ -162,11 +162,18 @@ class HostSafetyTests(unittest.TestCase):
             self.assertEqual(installed.read_bytes(), b"initial binary")
             recorded = host_state.read_bytes()
 
+            legacy_ledger = host_state.parent / "traffic-state.json"
+            runtime_ledger = host_state.parent / "runtime" / legacy_ledger.name
+            ledger = b'{"accumulated_rx": 123}'
+            legacy_ledger.write_bytes(ledger)
+
             binary.write_bytes(b"replacement binary")
             second = run_bash(install)
             self.assertEqual(second.returncode, 0, second.stderr)
             self.assertEqual(installed.read_bytes(), b"replacement binary")
             self.assertEqual(host_state.read_bytes(), recorded)
+            self.assertFalse(legacy_ledger.exists())
+            self.assertEqual(runtime_ledger.read_bytes(), ledger)
 
     def test_release_workflow_injects_public_key_before_bundling(self):
         yml = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
