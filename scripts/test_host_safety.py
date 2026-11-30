@@ -140,6 +140,48 @@ else:
 
 
 class HostSafetyTests(unittest.TestCase):
+    def test_argo_subscription_probe_passes_private_urls_on_stdin(self):
+        if run_bash("command -v jq >/dev/null").returncode != 0:
+            self.skipTest("jq is required for the Argo check")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            vsm = root / "usr/local/bin/vps-sub-meter"
+            vsm.parent.mkdir(parents=True)
+            stubs = {
+                vsm: """case "$3" in
+  config) printf '%s\\n' '{"argo":{"loopback_sub_port":18081,"ws_inbounds":[]}}' ;;
+  sub) printf '%s\\n' '{"argo":{"shadowrocket":"https://argo.example.com/sub/fixture-key/shadowrocket.txt"}}' ;;
+  *) exit 1 ;;
+esac""",
+                fake_bin / "systemctl": "echo active",
+                fake_bin / "curl": """case "$*" in
+  */ready*) echo '{"readyConnections":1}' ;;
+  *fixture-key*) exit 1 ;;
+  *'--config -'*)
+    IFS= read -r config
+    case "$config" in
+      'url = "http://127.0.0.1:18081/sub/fixture-key/shadowrocket.txt"'|\
+      'url = "https://argo.example.com/sub/fixture-key/shadowrocket.txt"') printf 200 ;;
+      *) exit 1 ;;
+    esac ;;
+  *) exit 1 ;;
+esac""",
+            }
+            for stub, body in stubs.items():
+                stub.write_text("#!/bin/bash\n" + body + "\n", encoding="utf-8", newline="\n")
+                stub.chmod(0o755)
+
+            result = run_bash(
+                f"PATH='{to_bash_path(fake_bin)}':$PATH VSM_ROOT='{to_bash_path(root)}' "
+                f"bash '{to_bash_path(REPO_ROOT / 'scripts/argo.sh')}' check"
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("本机订阅回源：HTTP 200", result.stdout)
+            self.assertIn("公网 Argo 订阅：HTTP 200", result.stdout)
+            self.assertNotIn("fixture-key", result.stdout + result.stderr)
+
     def test_install_from_local_dir_can_replace_an_existing_binary(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

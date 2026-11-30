@@ -174,8 +174,19 @@ EOF
   fi
 )
 
+probe_subscription() {
+  local target=$1 protocol=$2 max_time=$3
+  # Keep the bearer URL in curl's standard input rather than its process arguments.
+  [[ $target != *[[:cntrl:]]* ]] || return 1
+  target=${target//\\/\\\\}
+  target=${target//\"/\\\"}
+  printf 'url = "%s"\n' "$target" |
+    curl --disable --config - --globoff --noproxy '*' --proto "=$protocol" \
+      --silent --max-time "$max_time" --output /dev/null --write-out '%{http_code}'
+}
+
 check_connector() {
-  local config port url route svc ready_json ready_conns local_code public_code err_msg ok=0
+  local config port url route svc ready_json ready_conns local_code public_code ok=0
   local ws_id ws_listen ws_port host_check
   config=$("${prefix}/usr/local/bin/vps-sub-meter" --root "$VSM_ROOT" config show)
   port=$(jq -er '.argo.loopback_sub_port' <<<"$config")
@@ -207,25 +218,19 @@ check_connector() {
     ok=1
   fi
 
-  local err_file
-  err_file=$(mktemp)
-  trap 'rm -f -- "$err_file"' RETURN
-
-  local_code=$(curl -sS --max-time 10 --output /dev/null --write-out '%{http_code}' "http://127.0.0.1:$port$route" 2>"$err_file" || true)
-  err_msg=$(tr '\n' ' ' <"$err_file" | sed 's/[[:space:]]*$//')
+  local_code=$(probe_subscription "http://127.0.0.1:$port$route" http 10 || true)
   if [[ $local_code == 200 ]]; then
     printf '本机订阅回源：HTTP %s\n' "$local_code"
   else
-    printf '本机订阅回源：HTTP %s%s\n' "${local_code:-000}" "${err_msg:+ ($err_msg)}"
+    printf '本机订阅回源：HTTP %s\n' "${local_code:-000}"
     ok=1
   fi
 
-  public_code=$(curl -sS --max-time 12 --output /dev/null --write-out '%{http_code}' "$url" 2>"$err_file" || true)
-  err_msg=$(tr '\n' ' ' <"$err_file" | sed 's/[[:space:]]*$//')
+  public_code=$(probe_subscription "$url" https 12 || true)
   if [[ $public_code == 200 ]]; then
     printf '公网 Argo 订阅：HTTP %s\n' "$public_code"
   else
-    printf '公网 Argo 订阅：HTTP %s%s\n' "${public_code:-000}" "${err_msg:+ ($err_msg)}"
+    printf '公网 Argo 订阅：HTTP %s\n' "${public_code:-000}"
     ok=1
   fi
 
