@@ -48,6 +48,7 @@ VPS_PUB_IPV4_CACHE=''
 CUR_VSM_VER=''
 CUR_XRAY_VER='未安装'
 CUR_SB_VER='未安装'
+CUR_CF_VER='未安装'
 SVC_VSM_STATE='未知'
 SVC_XRAY_STATE='未知'
 SVC_SB_STATE='未知'
@@ -56,9 +57,11 @@ SVC_ARGO_STATE='未启用'
 LATEST_VSM_VER=''
 LATEST_XRAY_VER=''
 LATEST_SB_VER=''
+LATEST_CF_VER=''
 HAS_VSM_UPDATE=0
 HAS_XRAY_UPDATE=0
 HAS_SB_UPDATE=0
+HAS_CF_UPDATE=0
 CACHE_MTIME_SEEN=''
 
 DASH_INITIALIZED=0
@@ -73,7 +76,9 @@ DASH_CERT_RENEW_COUNT=0
 DASH_REALITY_SNI='—'
 DASH_NODES_LINE1=''
 DASH_NODES_LINE2=''
-DASH_PANEL_SSH_CMD=''
+DASH_PROFILE_NAME=''
+DASH_ARGO_PROFILE_NAME=''
+DASH_ARGO_IPS_FILE='/etc/vps-sub-meter/argo-ips.txt'
 
 paint() {
   if "$color"; then
@@ -328,16 +333,17 @@ is_ip_host() {
 }
 
 pause_if_interactive() {
+  local label=${1:-'按回车返回上一级菜单'}
   if "$interactive"; then
     printf '\n' >&2
-    ask '按回车返回主菜单' '' || true
+    ask "$label" '' || true
   fi
 }
 
 require_initialized() {
   if [[ ! -e $config_path ]]; then
     printf '尚未初始化配置，请先选择 1 初始化。\n' >&2
-    pause_if_interactive
+    pause_if_interactive '按回车返回主菜单'
     return 1
   fi
 }
@@ -383,23 +389,25 @@ read_version_cache() {
   file=$(version_cache_path)
   [[ -r $file ]] || return 1
   CACHE_MTIME_SEEN=$(cache_file_mtime "$file" 2>/dev/null || printf '')
-  local ts=0 vsm_v='' xray_v='' sb_v='' ip4=''
+  local ts=0 vsm_v='' xray_v='' sb_v='' cf_v='' has_cf_key=0 ip4=''
   while IFS='=' read -r k v; do
     case $k in
       ts) [[ $v =~ ^[0-9]+$ ]] && ts=$v ;;
       vsm) [[ $v =~ ^[0-9A-Za-z._-]*$ ]] && vsm_v=$v ;;
       xray) [[ $v =~ ^[0-9A-Za-z._-]*$ ]] && xray_v=$v ;;
       singbox) [[ $v =~ ^[0-9A-Za-z._-]*$ ]] && sb_v=$v ;;
+      cloudflared) has_cf_key=1; [[ $v =~ ^[0-9A-Za-z._-]*$ ]] && cf_v=$v ;;
       ipv4) [[ $v =~ ^[0-9.]*$ ]] && ip4=$v ;;
     esac
   done <"$file"
   LATEST_VSM_VER=$vsm_v
   LATEST_XRAY_VER=$xray_v
   LATEST_SB_VER=$sb_v
+  LATEST_CF_VER=$cf_v
   [[ -n $ip4 ]] && VPS_PUB_IPV4_CACHE=$ip4
   local now
   now=$(date +%s 2>/dev/null || printf '0')
-  ((ts > 0 && now - ts < VERSION_CACHE_TTL))
+  ((has_cf_key && ts > 0 && now - ts < VERSION_CACHE_TTL))
 }
 
 invalidate_version_cache() {
@@ -429,7 +437,7 @@ fetch_github_latest_tag() {
 }
 
 refresh_version_cache_worker() {
-  local file dir tmp vsm_v='' xray_v='' sb_v='' ip4='' now work
+  local file dir tmp vsm_v='' xray_v='' sb_v='' cf_v='' ip4='' now work
   file=$(version_cache_path)
   dir=$(dirname "$file")
   mkdir -p "$dir" 2>/dev/null || return 0
@@ -437,6 +445,7 @@ refresh_version_cache_worker() {
   (fetch_github_latest_tag 'xiaolingxiaoying/vps-sub-meter' >"$work/vsm" 2>/dev/null || true) &
   (fetch_github_latest_tag 'XTLS/Xray-core' >"$work/xray" 2>/dev/null || true) &
   (fetch_github_latest_tag 'SagerNet/sing-box' >"$work/sb" 2>/dev/null || true) &
+  (fetch_github_latest_tag 'cloudflare/cloudflared' >"$work/cf" 2>/dev/null || true) &
   (
     local ip=''
     ip=$(curl -4 --disable --noproxy '*' --fail --silent --connect-timeout 2 --max-time 3 \
@@ -447,14 +456,15 @@ refresh_version_cache_worker() {
   vsm_v=$(cat "$work/vsm" 2>/dev/null || true)
   xray_v=$(cat "$work/xray" 2>/dev/null || true)
   sb_v=$(cat "$work/sb" 2>/dev/null || true)
+  cf_v=$(cat "$work/cf" 2>/dev/null || true)
   ip4=$(cat "$work/ip4" 2>/dev/null || true)
   rm -rf "$work" 2>/dev/null || true
   now=$(date +%s 2>/dev/null || printf '0')
   (
     umask 077
     tmp=$(mktemp "${dir}/.vsm-ver.XXXXXX") || exit 0
-    printf 'ts=%s\nvsm=%s\nxray=%s\nsingbox=%s\nipv4=%s\n' \
-      "$now" "$vsm_v" "$xray_v" "$sb_v" "$ip4" >"$tmp"
+    printf 'ts=%s\nvsm=%s\nxray=%s\nsingbox=%s\ncloudflared=%s\nipv4=%s\n' \
+      "$now" "$vsm_v" "$xray_v" "$sb_v" "$cf_v" "$ip4" >"$tmp"
     mv -f "$tmp" "$file"
   ) 2>/dev/null || true
 }
@@ -473,6 +483,7 @@ evaluate_update_flags() {
   HAS_VSM_UPDATE=0
   HAS_XRAY_UPDATE=0
   HAS_SB_UPDATE=0
+  HAS_CF_UPDATE=0
   if [[ -n $LATEST_VSM_VER && -n $CUR_VSM_VER ]] && version_gt "$LATEST_VSM_VER" "$CUR_VSM_VER"; then
     HAS_VSM_UPDATE=1
   fi
@@ -481,6 +492,9 @@ evaluate_update_flags() {
   fi
   if [[ -n $LATEST_SB_VER && $CUR_SB_VER != '未安装' ]] && version_gt "$LATEST_SB_VER" "$CUR_SB_VER"; then
     HAS_SB_UPDATE=1
+  fi
+  if [[ -n $LATEST_CF_VER && $CUR_CF_VER != '未安装' ]] && version_gt "$LATEST_CF_VER" "$CUR_CF_VER"; then
+    HAS_CF_UPDATE=1
   fi
 }
 
@@ -609,9 +623,43 @@ svc_active_label() {
   esac
 }
 
+resolve_cf_bin() {
+  local host_state=$prefix/var/lib/vps-sub-meter/host-state.json rec_bin='' cand=''
+  if [[ -r $host_state ]]; then
+    rec_bin=$(jq -r '.cores.cloudflared.bin // empty' "$host_state" 2>/dev/null || true)
+    if [[ -n $rec_bin ]]; then
+      cand=$( [[ $root == / ]] && printf '%s' "$rec_bin" || printf '%s/%s' "$prefix" "${rec_bin#/}" )
+      if [[ -x $cand ]]; then
+        printf '%s' "$cand"
+        return 0
+      fi
+    fi
+  fi
+  for cand in "$prefix/usr/local/lib/vps-sub-meter/bin/cloudflared" "$prefix/usr/local/bin/cloudflared"; do
+    if [[ -x $cand ]]; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  done
+  if [[ $root == / ]]; then
+    cand=$(command -v cloudflared 2>/dev/null || true)
+    if [[ -n $cand && -x $cand ]]; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+extract_cf_version() {
+  local cf_bin=$1 raw=''
+  raw=$("$cf_bin" --version 2>/dev/null | awk 'NR==1{ for (i=1; i<=NF; i++) if ($i ~ /^v?[0-9]+(\.[0-9]+)+([-.][0-9A-Za-z.]+)?$/) { print $i; exit } }' || true)
+  [[ -n $raw ]] && normalize_ver "$raw"
+}
+
 collect_core_and_versions() {
   local force_ver=${1:-0}
-  local vsm_ver='' xray_ver='' sb_ver=''
+  local vsm_ver='' xray_ver='' sb_ver='' cf_ver=''
   if [[ -n $DASH_STATUS_JSON ]]; then
     vsm_ver=$(jq -r '.version // empty' <<<"$DASH_STATUS_JSON" 2>/dev/null || true)
   fi
@@ -620,7 +668,7 @@ collect_core_and_versions() {
   fi
   CUR_VSM_VER=$(normalize_ver "$vsm_ver")
 
-  local xray_bin='' sb_bin=''
+  local xray_bin='' sb_bin='' cf_bin=''
   for xray_bin in "$prefix/usr/local/lib/vps-sub-meter/bin/xray" "$prefix/usr/local/bin/xray"; do
     [[ -x $xray_bin ]] && break
     xray_bin=''
@@ -651,6 +699,17 @@ collect_core_and_versions() {
     CUR_SB_VER='未安装'
   fi
 
+  if cf_bin=$(resolve_cf_bin); then
+    if [[ $root == / ]]; then
+      cf_ver=$(extract_cf_version "$cf_bin")
+      CUR_CF_VER=${cf_ver:-未知}
+    else
+      CUR_CF_VER='已部署'
+    fi
+  else
+    CUR_CF_VER='未安装'
+  fi
+
   SVC_VSM_STATE=$(svc_active_label 'vps-sub-meter.service')
   SVC_XRAY_STATE=$(svc_active_label 'vps-sub-meter-xray.service')
   SVC_SB_STATE=$(svc_active_label 'vps-sub-meter-singbox.service')
@@ -659,7 +718,7 @@ collect_core_and_versions() {
   if [[ $root == / ]] && "$interactive"; then
     local cache_file
     cache_file=$(version_cache_path)
-    if ((force_ver)) || [[ ! -r $cache_file ]]; then
+    if ((force_ver)) || [[ ! -r $cache_file ]] || ! grep -q '^cloudflared=' "$cache_file" 2>/dev/null; then
       refresh_version_cache_worker
       read_version_cache >/dev/null 2>&1 || true
     elif ! read_version_cache; then
@@ -805,10 +864,19 @@ collect_node_and_cert_info() {
   DASH_REALITY_SNI='—'
   DASH_NODES_LINE1=''
   DASH_NODES_LINE2=''
+  DASH_PROFILE_NAME=''
+  DASH_ARGO_PROFILE_NAME=''
+  DASH_ARGO_IPS_FILE='/etc/vps-sub-meter/argo-ips.txt'
 
   ((DASH_INITIALIZED)) || return 0
   DASH_CONFIG_JSON=$(vsm config show 2>/dev/null || true)
   [[ -n $DASH_CONFIG_JSON ]] || return 0
+
+  DASH_PROFILE_NAME=$(jq -r '.profile_name // empty' <<<"$DASH_CONFIG_JSON" 2>/dev/null || true)
+  DASH_ARGO_PROFILE_NAME=$(jq -r '.argo.profile_name // empty' <<<"$DASH_CONFIG_JSON" 2>/dev/null || true)
+  local cfg_ips_file
+  cfg_ips_file=$(jq -r '.argo.preferred_ips_file // empty' <<<"$DASH_CONFIG_JSON" 2>/dev/null || true)
+  [[ -n $cfg_ips_file ]] && DASH_ARGO_IPS_FILE=$cfg_ips_file
 
   detect_cert_summary "$DASH_CONFIG_JSON"
 
@@ -835,36 +903,6 @@ collect_node_and_cert_info() {
   DASH_NODES_LINE2="${n4}  ${n5}"
 }
 
-build_panel_ssh_command() {
-  local ssh_user host ssh_port='' port_opt=''
-  ssh_user=${SUDO_USER:-${USER:-$(id -un 2>/dev/null || printf 'root')}}
-  host=''
-  if [[ -n $DASH_CONFIG_JSON ]]; then
-    host=$(jq -r '.domain | gsub("^\\s+|\\s+$"; "")' <<<"$DASH_CONFIG_JSON" 2>/dev/null || true)
-    if [[ -z $host ]]; then
-      host=$(jq -r '.public_ip | gsub("^\\s+|\\s+$"; "")' <<<"$DASH_CONFIG_JSON" 2>/dev/null || true)
-    fi
-  fi
-  if [[ -z $host ]]; then
-    if [[ $VPS_IPV4 != '无' ]]; then
-      host=$VPS_IPV4
-    elif [[ $VPS_IPV6 != '无' ]]; then
-      host="[$VPS_IPV6]"
-    else
-      host='<VPS_IP>'
-    fi
-  elif [[ $host == *:* && $host != \[*\] ]]; then
-    host="[$host]"
-  fi
-  if [[ -n ${SSH_CONNECTION:-} ]]; then
-    ssh_port=$(awk '{print $4}' <<<"$SSH_CONNECTION" 2>/dev/null || true)
-  fi
-  if [[ $ssh_port =~ ^[0-9]+$ && $ssh_port != 22 ]]; then
-    port_opt="-p ${ssh_port} "
-  fi
-  DASH_PANEL_SSH_CMD="ssh -t -o ExitOnForwardFailure=yes ${port_opt}-L 127.0.0.1:8787:127.0.0.1:8787 ${ssh_user}@${host} 'sudo /usr/local/bin/vps-sub-meter panel'"
-}
-
 collect_dashboard_data() {
   local force_ver=${1:-0}
   if [[ -e $config_path ]]; then
@@ -880,7 +918,6 @@ collect_dashboard_data() {
     invalidate_version_cache
   fi
   collect_core_and_versions "$force_ver"
-  build_panel_ssh_command
 }
 
 format_iec_bytes() {
@@ -904,7 +941,7 @@ format_ver_badge() {
   fi
   if ((has_upd)) && [[ -n $latest ]]; then
     upd_disp=" $(paint '1;33' "→ 新版 v${latest}")"
-  elif [[ -n $latest && $cur != '未安装' && $cur != '已部署' ]]; then
+  elif [[ -n $latest && $cur != '未安装' && $cur != '已部署' && $cur != '未知' ]]; then
     upd_disp=" $(paint 2 '(最新)')"
   fi
   printf '[%s] %s%s' "$svc" "$cur_disp" "$upd_disp"
@@ -963,9 +1000,14 @@ render_main_menu_body() {
       else
         proto_label=$(paint 33 "HTTP 明文 (${host_addr})")
       fi
-      print_kv_pair '订阅地址' "$proto_label" '证书形式' "$DASH_CERT_SUMMARY"
-      print_kv_pair 'REALITY 伪装' "$(paint 36 "$DASH_REALITY_SNI")" '主力端口' "$DASH_NODES_LINE1"
-      print_kv_pair '备用/UDP' "$DASH_NODES_LINE2"
+      local sub_name_disp argo_name_disp=''
+      sub_name_disp=$(paint '1;36' "${DASH_PROFILE_NAME:-VPS 5Proto-PQC}")
+      if [[ -n $DASH_ARGO_PROFILE_NAME ]] && jq -e '.argo.enabled == true' <<<"$DASH_CONFIG_JSON" >/dev/null 2>&1; then
+        argo_name_disp="  $(paint 2 'Argo:') $(paint 36 "$DASH_ARGO_PROFILE_NAME")"
+      fi
+      print_kv_pair '订阅名称' "${sub_name_disp}${argo_name_disp}" '证书形式' "$DASH_CERT_SUMMARY"
+      print_kv_pair '订阅地址' "$proto_label" 'REALITY 伪装' "$(paint 36 "$DASH_REALITY_SNI")"
+      print_kv_pair '主力端口' "$DASH_NODES_LINE1" '备用/UDP' "$DASH_NODES_LINE2"
 
       if [[ -n $DASH_STATUS_JSON ]]; then
         local up_b down_b tot_b lim_b tz reset_ts reset_str iface gen_id node_cnt argo_on pending
@@ -1012,12 +1054,13 @@ render_main_menu_body() {
 
     # ── 2. 内核版本与服务状态 ──
     ((compact == 0)) && hr_line '─' '2'
-    local vsm_badge xray_badge sb_badge
+    local vsm_badge xray_badge sb_badge cf_badge
     vsm_badge=$(format_ver_badge "${CUR_VSM_VER:-?}" "$SVC_VSM_STATE" "$HAS_VSM_UPDATE" "$LATEST_VSM_VER")
     xray_badge=$(format_ver_badge "$CUR_XRAY_VER" "$SVC_XRAY_STATE" "$HAS_XRAY_UPDATE" "$LATEST_XRAY_VER")
     sb_badge=$(format_ver_badge "$CUR_SB_VER" "$SVC_SB_STATE" "$HAS_SB_UPDATE" "$LATEST_SB_VER")
+    cf_badge=$(format_ver_badge "$CUR_CF_VER" "$SVC_ARGO_STATE" "$HAS_CF_UPDATE" "$LATEST_CF_VER")
     print_kv_pair '控制面 vsm' "$vsm_badge" 'Xray 内核' "$xray_badge"
-    print_kv_pair 'sing-box 内核' "$sb_badge"
+    print_kv_pair 'sing-box 内核' "$sb_badge" 'cloudflared' "$cf_badge"
 
     # ── 3. VPS 状态 ──
     ((compact == 0)) && hr_line '─' '2'
@@ -1106,8 +1149,13 @@ render_main_menu_body() {
   fi
   if "$interactive"; then
     hr_line '─' '2'
-    printf '  %s\n' "$(paint 2 '网页管理面板 (在本机运行 SSH 转发后打开 http://127.0.0.1:8787/):')"
-    printf '  %s\n' "$(paint 36 "$DASH_PANEL_SSH_CMD")"
+    print_kv_pair '主配置' "$(paint 2 '/etc/vps-sub-meter/config.toml')" '密钥库' "$(paint 2 '/etc/vps-sub-meter/secrets.json')"
+    print_kv_pair '优选 IP' "$(paint 2 "$DASH_ARGO_IPS_FILE")" '模板目录' "$(paint 2 '/etc/vps-sub-meter/templates/')"
+    if ((compact == 0)); then
+      print_kv_pair '内核配置' "$(paint 2 '/etc/vps-sub-meter/{xray,sing-box}/config.json')"
+    fi
+  else
+    printf '配置文件: 主配置=/etc/vps-sub-meter/config.toml  密钥=/etc/vps-sub-meter/secrets.json  优选IP=%s  模板=/etc/vps-sub-meter/templates/\n' "$DASH_ARGO_IPS_FILE"
   fi
 }
 
@@ -1370,58 +1418,63 @@ initialize() {
   if ((rc == 0)); then
     jq -c '.config' <<<"$candidate" | vsm config apply --if-revision "$base_rev" || rc=$?
   fi
-  pause_if_interactive
+  pause_if_interactive '按回车返回主菜单'
   return "$rc"
 }
 
 manage_ports() {
   require_initialized || return 1
-  local current node description index=1 candidate port_args=(--ports=keep) rc=0 direct_nodes=()
-  load_direct_nodes || return 1
-  menu_heading '节点端口设置'
-  current=$(vsm config show) || { pause_if_interactive; return 1; }
-  for node in "${direct_nodes[@]}"; do
-    description=$(jq -r --arg node "$node" \
-      '.nodes[$node] | "\(.name)  \(.port)\(if .enabled then "" else "（已停用）" end)"' <<<"$current") || return 1
-    menu_item "$index" "$description"
-    ((index += 1))
+  local current node description index candidate port_args rc direct_nodes=()
+  while true; do
+    direct_nodes=()
+    load_direct_nodes || return 1
+    index=1
+    port_args=(--ports=keep)
+    rc=0
+    menu_heading '节点端口设置'
+    current=$(vsm config show) || { pause_if_interactive '按回车返回主菜单'; return 1; }
+    for node in "${direct_nodes[@]}"; do
+      description=$(jq -r --arg node "$node" \
+        '.nodes[$node] | "\(.name)  \(.port)\(if .enabled then "" else "（已停用）" end)"' <<<"$current") || return 1
+      menu_item "$index" "$description"
+      ((index += 1))
+    done
+    menu_item "$index" '使用模板默认端口'
+    menu_item "$((index + 1))" '重新随机分配端口'
+    menu_item 0 '返回主菜单'
+    choose "$((index + 1))" '选择节点或端口方案' 0 || return 0
+    if ((answer == index)); then
+      port_args=(--ports=defaults)
+    elif ((answer == index + 1)); then
+      port_args=(--ports=random)
+    else
+      ask_node_port "$current" "${direct_nodes[answer-1]}" port_args || continue
+    fi
+    if ! candidate=$(vsm config prepare "${port_args[@]}"); then
+      pause_if_interactive
+      continue
+    fi
+    menu_section '端口预览'
+    jq -r '.config.nodes[] | "  \(.name): \(.port)"' <<<"$candidate" || return 1
+    if jq -e --argjson current "$current" '.config.nodes == $current.nodes' >/dev/null <<<"$candidate"; then
+      printf '节点端口未修改。\n'
+      pause_if_interactive
+      continue
+    fi
+    local base_rev=''
+    base_rev=$(jq -r '.base_revision // ""' <<<"$candidate") || return 1
+    confirm '确认应用节点端口并更新订阅' 2 || continue
+    jq -c '.config' <<<"$candidate" | vsm config apply --if-revision "$base_rev" || rc=$?
+    pause_if_interactive
   done
-  menu_item "$index" '使用模板默认端口'
-  menu_item "$((index + 1))" '重新随机分配端口'
-  menu_item 0 '返回主菜单'
-  choose "$((index + 1))" '选择节点或端口方案' 0 || return 0
-  if ((answer == index)); then
-    port_args=(--ports=defaults)
-  elif ((answer == index + 1)); then
-    port_args=(--ports=random)
-  else
-    ask_node_port "$current" "${direct_nodes[answer-1]}" port_args || return 0
-  fi
-  if ! candidate=$(vsm config prepare "${port_args[@]}"); then
-    pause_if_interactive
-    return 1
-  fi
-  menu_section '端口预览'
-  jq -r '.config.nodes[] | "  \(.name): \(.port)"' <<<"$candidate" || return 1
-  if jq -e --argjson current "$current" '.config.nodes == $current.nodes' >/dev/null <<<"$candidate"; then
-    printf '节点端口未修改。\n'
-    pause_if_interactive
-    return 0
-  fi
-  local base_rev=''
-  base_rev=$(jq -r '.base_revision // ""' <<<"$candidate") || return 1
-  confirm '确认应用节点端口并更新订阅' 2 || return 0
-  jq -c '.config' <<<"$candidate" | vsm config apply --if-revision "$base_rev" || rc=$?
-  pause_if_interactive
-  return "$rc"
 }
 
-subscriptions() {
-  require_initialized || return 1
+show_subscription_qr_flow() {
+  local token_name=${1-} force_argo=${2-0}
   local links selection=()
-  menu_heading '查看订阅与二维码'
-  ask '凭据名称（回车使用默认凭据）' '' || return 0
-  if [[ -n $answer ]]; then selection=(--token-name "$answer"); fi
+  if [[ -n $token_name ]]; then
+    selection=(--token-name "$token_name")
+  fi
   if ! links=$(vsm sub --json "${selection[@]}"); then
     pause_if_interactive
     return 1
@@ -1429,11 +1482,19 @@ subscriptions() {
   jq -r '"\n直连订阅", (.direct | to_entries[] | "  \(.key): \(.value)"),
     (if .argo then "\nArgo 订阅", (.argo | to_entries[] | "  \(.key): \(.value)") else empty end)' <<<"$links" || return 1
   local qr_source=direct sb_label='sing-box'
-  if jq -e '.argo != null' >/dev/null <<<"$links"; then
+  if ((force_argo)); then
+    if ! jq -e '.argo != null' >/dev/null <<<"$links"; then
+      printf 'Argo 隧道订阅尚未启用。\n' >&2
+      pause_if_interactive
+      return 1
+    fi
+    selection+=(--argo)
+    qr_source=argo
+  elif jq -e '.argo != null' >/dev/null <<<"$links"; then
     menu_section '二维码订阅来源'
     menu_item 1 '直连'
     menu_item 2 'Argo 隧道'
-    menu_item 0 '返回主菜单'
+    menu_item 0 '返回上一级'
     choose 2 '选择订阅来源' 0 || return 0
     if [[ $answer == 2 ]]; then
       selection+=(--argo)
@@ -1444,15 +1505,17 @@ subscriptions() {
     sb_label='sing-box（当前未启用）'
   fi
   menu_section '二维码格式'
-  menu_item 1 'Clash'
-  menu_item 2 "$sb_label"
-  menu_item 3 'Shadowrocket'
-  menu_item 0 '返回主菜单'
-  choose 3 '选择客户端格式' 0 || return 0
+  menu_item 1 '通用智能订阅 (推荐)'
+  menu_item 2 'Clash / Mihomo'
+  menu_item 3 "$sb_label"
+  menu_item 4 'Shadowrocket'
+  menu_item 0 '返回上一级'
+  choose 4 '选择客户端格式' 0 || return 0
   case $answer in
-    1) selection+=(--qr) ;;
-    2) selection+=(--qr-format sing-box) ;;
-    3) selection+=(--qr-format shadowrocket) ;;
+    1) selection+=(--qr-format universal) ;;
+    2) selection+=(--qr) ;;
+    3) selection+=(--qr-format sing-box) ;;
+    4) selection+=(--qr-format shadowrocket) ;;
   esac
   local rc=0
   vsm sub "${selection[@]}" || rc=$?
@@ -1460,122 +1523,181 @@ subscriptions() {
   return "$rc"
 }
 
+subscriptions() {
+  require_initialized || return 1
+  local current profile_name argo_profile_name argo_enabled candidate base_rev rc
+  while true; do
+    rc=0
+    menu_heading '查看订阅与二维码'
+    current=$(vsm config show) || { pause_if_interactive '按回车返回主菜单'; return 1; }
+    profile_name=$(jq -r '.profile_name // "VPS 5Proto-PQC"' <<<"$current")
+    argo_profile_name=$(jq -r '.argo.profile_name // "Argo TCP"' <<<"$current")
+    argo_enabled=$(jq -r '.argo.enabled // false' <<<"$current")
+    printf '当前订阅名称: 直连=%s' "$profile_name" >&2
+    if [[ $argo_enabled == true ]]; then
+      printf '  |  Argo=%s' "$argo_profile_name" >&2
+    fi
+    printf '\n\n' >&2
+    menu_item 1 '查看默认凭据订阅与二维码（含通用订阅）'
+    menu_item 2 '按指定凭据名称查看订阅与二维码'
+    menu_item 3 '修改订阅名称（用于客户端显示与下载文件名）'
+    menu_item 0 '返回主菜单'
+    choose 3 '选择订阅操作' 0 || return 0
+    case $answer in
+      1)
+        show_subscription_qr_flow '' 0 || true
+        ;;
+      2)
+        ask '凭据名称（回车使用默认凭据，0 返回）' '' || continue
+        show_subscription_qr_flow "$answer" 0 || true
+        ;;
+      3)
+        local new_name new_argo_name prep_args=()
+        ask '直连订阅名称（0 返回）' "$profile_name" || continue
+        new_name=$answer
+        [[ -n $new_name ]] && prep_args+=(--profile-name "$new_name")
+        if [[ $argo_enabled == true ]]; then
+          ask 'Argo 订阅名称（0 返回）' "$argo_profile_name" || continue
+          new_argo_name=$answer
+          [[ -n $new_argo_name ]] && prep_args+=(--argo-profile-name "$new_argo_name")
+        fi
+        if [[ ${#prep_args[@]} -eq 0 ]]; then
+          continue
+        fi
+        if ! candidate=$(vsm config prepare "${prep_args[@]}"); then
+          pause_if_interactive
+          continue
+        fi
+        base_rev=$(jq -r '.base_revision // ""' <<<"$candidate") || return 1
+        confirm '确认更新订阅名称并立即生效' 1 || continue
+        jq -c '.config' <<<"$candidate" | vsm config apply --if-revision "$base_rev" || rc=$?
+        pause_if_interactive
+        ;;
+    esac
+  done
+}
+
 tokens() {
   require_initialized || return 1
-  local list name
-  menu_heading '管理订阅凭据'
-  if ! list=$(vsm token list --json); then
-    pause_if_interactive
-    return 1
-  fi
-  if ! jq -r '.[] | [.name, .masked, (if .default then "默认" else "" end)] | @tsv' <<<"$list"; then
-    pause_if_interactive
-    return 1
-  fi
-  printf '\n'
-  menu_item 1 '新增订阅凭据'
-  menu_item 2 '轮换默认凭据'
-  menu_item 3 '吊销指定凭据'
-  menu_item 0 '返回主菜单'
-  choose 3 '选择凭据操作' || return 0
-  local rc=0
-  case $answer in
-    1)
-      ask '设备名称' || return 1
-      vsm token add -- "$answer" || rc=$?
-      pause_if_interactive
-      return "$rc"
-      ;;
-    2)
-      confirm '确认轮换默认凭据，旧订阅链接将失效' 2 || return 1
-      vsm token rotate || rc=$?
-      pause_if_interactive
-      return "$rc"
-      ;;
-    3)
-      ask '要吊销的凭据名称' || return 1
-      name=$answer
-      confirm '确认吊销该凭据' 2 || return 1
-      vsm token revoke -- "$name" || rc=$?
-      pause_if_interactive
-      return "$rc"
-      ;;
-  esac
+  local list name rc
+  while true; do
+    rc=0
+    menu_heading '管理订阅凭据'
+    if ! list=$(vsm token list --json); then
+      pause_if_interactive '按回车返回主菜单'
+      return 1
+    fi
+    if ! jq -r '.[] | [.name, .masked, (if .default then "默认" else "" end)] | @tsv' <<<"$list"; then
+      pause_if_interactive '按回车返回主菜单'
+      return 1
+    fi
+    printf '\n'
+    menu_item 1 '新增订阅凭据'
+    menu_item 2 '轮换默认凭据'
+    menu_item 3 '吊销指定凭据'
+    menu_item 0 '返回主菜单'
+    choose 3 '选择凭据操作' || return 0
+    case $answer in
+      1)
+        ask '设备名称' || continue
+        vsm token add -- "$answer" || rc=$?
+        pause_if_interactive
+        ;;
+      2)
+        confirm '确认轮换默认凭据，旧订阅链接将失效' 2 || continue
+        vsm token rotate || rc=$?
+        pause_if_interactive
+        ;;
+      3)
+        ask '要吊销的凭据名称' || continue
+        name=$answer
+        confirm '确认吊销该凭据' 2 || continue
+        vsm token revoke -- "$name" || rc=$?
+        pause_if_interactive
+        ;;
+    esac
+  done
 }
 
 uninstall_vsm() {
   local flags=() rc=0
   if [[ ! -f $script_dir/uninstall.sh ]]; then
     printf '找不到卸载脚本: %s\n' "$script_dir/uninstall.sh" >&2
-    pause_if_interactive
+    pause_if_interactive '按回车返回主菜单'
     return 1
   fi
-  menu_heading '卸载 vps-sub-meter'
-  menu_item 1 '彻底卸载' 31
-  menu_item 2 '卸载并保留配置与流量账本'
-  menu_item 0 '返回主菜单'
-  choose 2 '选择卸载模式' 0 || return 0
-  case $answer in
-    1) flags=() ;;
-    2) flags=(--keep-config) ;;
-  esac
-  bash "$script_dir/uninstall.sh" --root "$root" "${flags[@]}" || rc=$?
-  case $rc in
-    0) exit 0 ;;
-    10) return 0 ;;
-    *) pause_if_interactive; return "$rc" ;;
-  esac
+  while true; do
+    rc=0
+    menu_heading '卸载 vps-sub-meter'
+    menu_item 1 '彻底卸载' 31
+    menu_item 2 '卸载并保留配置与流量账本'
+    menu_item 0 '返回主菜单'
+    choose 2 '选择卸载模式' 0 || return 0
+    case $answer in
+      1) flags=() ;;
+      2) flags=(--keep-config) ;;
+    esac
+    bash "$script_dir/uninstall.sh" --root "$root" "${flags[@]}" || rc=$?
+    case $rc in
+      0) exit 0 ;;
+      10) continue ;;
+      *) pause_if_interactive ;;
+    esac
+  done
 }
 
 update_cores() {
   local rc=0 use_latest=0
   if [[ ! -f $script_dir/cores.sh ]]; then
     printf '找不到内核更新脚本: %s\n' "$script_dir/cores.sh" >&2
-    pause_if_interactive
+    pause_if_interactive '按回车返回主菜单'
     return 1
   fi
-  menu_heading '更新代理内核 / 网络参数调优'
-  printf '  Xray 当前: %s%s\n' "$CUR_XRAY_VER" "${LATEST_XRAY_VER:+  |  GitHub 最新: $LATEST_XRAY_VER}"
-  printf '  sing-box 当前: %s%s\n\n' "$CUR_SB_VER" "${LATEST_SB_VER:+  |  GitHub 最新: $LATEST_SB_VER}"
-  if ((HAS_XRAY_UPDATE || HAS_SB_UPDATE)) && [[ -n $LATEST_XRAY_VER || -n $LATEST_SB_VER ]]; then
-    menu_item 1 '更新到脚本指定稳定版本'
-    menu_item 2 '更新到 GitHub 最新 Release 版本'
-    menu_item 3 '显式网络参数调优 / 预览 / 恢复 (BBR / UDP)'
-    menu_item 0 '返回主菜单'
-    choose 3 '选择维护操作' 1 || return 0
-    case $answer in
-      2) use_latest=1 ;;
-      3) manage_network_tune; return $? ;;
-    esac
-  else
-    menu_item 1 '更新 Xray 与 sing-box 内核到脚本指定版本'
-    menu_item 2 '显式网络参数调优 / 预览 / 恢复 (BBR / UDP)'
-    menu_item 0 '返回主菜单'
-    choose 2 '选择维护操作' 1 || return 0
-    [[ $answer == 2 ]] && { manage_network_tune; return $?; }
-  fi
-  if [[ $root == / ]]; then
-    local cores_opt=()
-    if [[ -e $config_path ]]; then
-      local cfg_cores
-      cfg_cores=$(vsm plan --json 2>/dev/null | jq -r '[.required_cores[] | select(.enabled and (.name == "xray" or .name == "sing-box")) | .name] | join(",")' 2>/dev/null || true)
-      [[ -n $cfg_cores ]] && cores_opt=(--cores "$cfg_cores")
-    fi
-    if ((use_latest)); then
-      XRAY_VERSION="${LATEST_XRAY_VER:-}" SING_BOX_VERSION="${LATEST_SB_VER:-}" \
-        bash "$script_dir/cores.sh" update "${cores_opt[@]}" || rc=$?
+  while true; do
+    rc=0
+    use_latest=0
+    menu_heading '更新代理内核 / 网络参数调优'
+    printf '  Xray 当前: %s%s\n' "$CUR_XRAY_VER" "${LATEST_XRAY_VER:+  |  GitHub 最新: $LATEST_XRAY_VER}"
+    printf '  sing-box 当前: %s%s\n\n' "$CUR_SB_VER" "${LATEST_SB_VER:+  |  GitHub 最新: $LATEST_SB_VER}"
+    if ((HAS_XRAY_UPDATE || HAS_SB_UPDATE)) && [[ -n $LATEST_XRAY_VER || -n $LATEST_SB_VER ]]; then
+      menu_item 1 '更新到脚本指定稳定版本'
+      menu_item 2 '更新到 GitHub 最新 Release 版本'
+      menu_item 3 '显式网络参数调优 / 预览 / 恢复 (BBR / UDP)'
+      menu_item 0 '返回主菜单'
+      choose 3 '选择维护操作' 1 || return 0
+      case $answer in
+        2) use_latest=1 ;;
+        3) manage_network_tune; continue ;;
+      esac
     else
-      bash "$script_dir/cores.sh" update "${cores_opt[@]}" || rc=$?
+      menu_item 1 '更新 Xray 与 sing-box 内核到脚本指定版本'
+      menu_item 2 '显式网络参数调优 / 预览 / 恢复 (BBR / UDP)'
+      menu_item 0 '返回主菜单'
+      choose 2 '选择维护操作' 1 || return 0
+      [[ $answer == 2 ]] && { manage_network_tune; continue; }
     fi
-  fi
-  if ((rc == 0)) && [[ -e $config_path ]]; then
-    vsm apply || rc=$?
-  fi
-  if ((rc == 0)); then
-    invalidate_version_cache
-  fi
-  pause_if_interactive
-  return "$rc"
+    if [[ $root == / ]]; then
+      local cores_opt=()
+      if [[ -e $config_path ]]; then
+        local cfg_cores
+        cfg_cores=$(vsm plan --json 2>/dev/null | jq -r '[.required_cores[] | select(.enabled and (.name == "xray" or .name == "sing-box")) | .name] | join(",")' 2>/dev/null || true)
+        [[ -n $cfg_cores ]] && cores_opt=(--cores "$cfg_cores")
+      fi
+      if ((use_latest)); then
+        XRAY_VERSION="${LATEST_XRAY_VER:-}" SING_BOX_VERSION="${LATEST_SB_VER:-}" \
+          bash "$script_dir/cores.sh" update "${cores_opt[@]}" || rc=$?
+      else
+        bash "$script_dir/cores.sh" update "${cores_opt[@]}" || rc=$?
+      fi
+    fi
+    if ((rc == 0)) && [[ -e $config_path ]]; then
+      vsm apply || rc=$?
+    fi
+    if ((rc == 0)); then
+      invalidate_version_cache
+    fi
+    pause_if_interactive
+  done
 }
 
 manage_network_tune() {
@@ -1585,88 +1707,92 @@ manage_network_tune() {
     pause_if_interactive
     return 1
   fi
-  menu_heading '内核网络参数调优 (BBR / UDP / MPTCP)'
-  VSM_ROOT="$root" bash "$script_dir/net.sh" tune-preview || true
-  printf '\n'
-  if [[ $root != / ]]; then
-    printf '沙箱模式下仅展示预览，不修改宿主机 sysctl。\n' >&2
+  while true; do
+    rc=0
+    menu_heading '内核网络参数调优 (BBR / UDP / MPTCP)'
+    VSM_ROOT="$root" bash "$script_dir/net.sh" tune-preview || true
+    printf '\n'
+    if [[ $root != / ]]; then
+      printf '沙箱模式下仅展示预览，不修改宿主机 sysctl。\n' >&2
+      pause_if_interactive
+      return 0
+    fi
+    menu_item 1 '应用全部推荐参数（记录原值）'
+    menu_item 2 '仅应用指定键（逗号分隔，如 net.ipv4.tcp_congestion_control,net.core.default_qdisc）'
+    menu_item 3 '恢复项目记录的原值（跳过管理员后续改动过的键）'
+    menu_item 0 '返回上一级'
+    choose 3 '选择操作' 0 || return 0
+    case $answer in
+      1)
+        confirm '确认写入 /etc/sysctl.d/99-vps-sub-meter.conf 并应用推荐参数' 2 || continue
+        VSM_ROOT="$root" bash "$script_dir/net.sh" tune-sysctl || rc=$?
+        ;;
+      2)
+        ask '请输入要应用的 sysctl 键（逗号分隔）' '' || continue
+        [[ -n $answer ]] || continue
+        confirm "确认应用选中的参数 ($answer)" 2 || continue
+        VSM_ROOT="$root" bash "$script_dir/net.sh" tune-sysctl --keys "$answer" || rc=$?
+        ;;
+      3)
+        confirm '确认恢复项目有记录且未被手动改动的参数' 2 || continue
+        VSM_ROOT="$root" bash "$script_dir/net.sh" restore-sysctl || rc=$?
+        ;;
+    esac
     pause_if_interactive
-    return 0
-  fi
-  menu_item 1 '应用全部推荐参数（记录原值）'
-  menu_item 2 '仅应用指定键（逗号分隔，如 net.ipv4.tcp_congestion_control,net.core.default_qdisc）'
-  menu_item 3 '恢复项目记录的原值（跳过管理员后续改动过的键）'
-  menu_item 0 '返回'
-  choose 3 '选择操作' 0 || return 0
-  case $answer in
-    1)
-      confirm '确认写入 /etc/sysctl.d/99-vps-sub-meter.conf 并应用推荐参数' 2 || return 0
-      VSM_ROOT="$root" bash "$script_dir/net.sh" tune-sysctl || rc=$?
-      ;;
-    2)
-      ask '请输入要应用的 sysctl 键（逗号分隔）' '' || return 0
-      [[ -n $answer ]] || return 0
-      confirm "确认应用选中的参数 ($answer)" 2 || return 0
-      VSM_ROOT="$root" bash "$script_dir/net.sh" tune-sysctl --keys "$answer" || rc=$?
-      ;;
-    3)
-      confirm '确认恢复项目有记录且未被手动改动的参数' 2 || return 0
-      VSM_ROOT="$root" bash "$script_dir/net.sh" restore-sysctl || rc=$?
-      ;;
-  esac
-  pause_if_interactive
-  return "$rc"
+  done
 }
 
 upgrade_vsm() {
   local rc=0
   if [[ ! -f $script_dir/upgrade.sh ]]; then
     printf '找不到程序升级脚本: %s\n' "$script_dir/upgrade.sh" >&2
-    pause_if_interactive
+    pause_if_interactive '按回车返回主菜单'
     return 1
   fi
-  menu_heading '更新 vps-sub-meter'
-  printf '  当前版本: %s%s\n\n' "${CUR_VSM_VER:-未知}" "${LATEST_VSM_VER:+  |  GitHub 最新: v$LATEST_VSM_VER}"
-  if [[ $root != / ]]; then
-    printf '沙箱模式下不支持执行宿主机程序升级。\n' >&2
-    pause_if_interactive
-    return 0
-  fi
-
-  menu_item 1 '检查升级兼容性（只读）'
-  menu_item 2 '升级到最新官方 Release'
-  menu_item 3 '升级到最新官方 Release（并覆盖部署模板）'
-  menu_item 0 '返回主菜单'
-  choose 3 '选择升级操作' 1 || return 0
-
-  case $answer in
-    1)
-      bash "$script_dir/upgrade.sh" --check || rc=$?
-      pause_if_interactive
-      return "$rc"
-      ;;
-    2)
-      confirm '确认从 GitHub 最新签名 Release 升级 vps-sub-meter' 1 || return 0
-      bash "$script_dir/upgrade.sh" --release-only || rc=$?
-      ;;
-    3)
-      confirm '确认升级 vps-sub-meter 并用新版覆盖现有部署模板' 2 || return 0
-      bash "$script_dir/upgrade.sh" --release-only --force-templates || rc=$?
-      ;;
-  esac
-
-  if ((rc == 0)); then
-    invalidate_version_cache
-    if "$interactive"; then
-      printf '\n' >&2
-      ask '升级完成，按回车重新加载新版菜单' '' || true
-      cleanup
-      exec "$prefix/usr/local/lib/vps-sub-meter/ly.sh"
+  while true; do
+    rc=0
+    menu_heading '更新 vps-sub-meter'
+    printf '  当前版本: %s%s\n\n' "${CUR_VSM_VER:-未知}" "${LATEST_VSM_VER:+  |  GitHub 最新: v$LATEST_VSM_VER}"
+    if [[ $root != / ]]; then
+      printf '沙箱模式下不支持执行宿主机程序升级。\n' >&2
+      pause_if_interactive '按回车返回主菜单'
+      return 0
     fi
-    return 0
-  fi
-  pause_if_interactive
-  return "$rc"
+
+    menu_item 1 '检查升级兼容性（只读）'
+    menu_item 2 '升级到最新官方 Release'
+    menu_item 3 '升级到最新官方 Release（并覆盖部署模板）'
+    menu_item 0 '返回主菜单'
+    choose 3 '选择升级操作' 1 || return 0
+
+    case $answer in
+      1)
+        bash "$script_dir/upgrade.sh" --check || rc=$?
+        pause_if_interactive
+        continue
+        ;;
+      2)
+        confirm '确认从 GitHub 最新签名 Release 升级 vps-sub-meter' 1 || continue
+        bash "$script_dir/upgrade.sh" --release-only || rc=$?
+        ;;
+      3)
+        confirm '确认升级 vps-sub-meter 并用新版覆盖现有部署模板' 2 || continue
+        bash "$script_dir/upgrade.sh" --release-only --force-templates || rc=$?
+        ;;
+    esac
+
+    if ((rc == 0)); then
+      invalidate_version_cache
+      if "$interactive"; then
+        printf '\n' >&2
+        ask '升级完成，按回车重新加载新版菜单' '' || true
+        cleanup
+        exec "$prefix/usr/local/lib/vps-sub-meter/ly.sh"
+      fi
+      return 0
+    fi
+    pause_if_interactive
+  done
 }
 
 view_logs() {
@@ -1703,428 +1829,554 @@ view_logs() {
       6) unit='ALL'; label='全部核心服务' ;;
     esac
 
-    menu_heading "日志操作 · ${label}"
-    menu_item 1 '查看最近 50 行'
-    menu_item 2 '查看最近 200 行'
-    menu_item 3 '实时跟踪日志 (Ctrl+C 停止返回)'
-    menu_item 4 '仅查看警告与错误 (最近 100 条)'
-    menu_item 0 '返回上一级'
-    choose 4 '选择查看方式' 1 || continue
-    mode=$answer
+    while true; do
+      menu_heading "日志操作 · ${label}"
+      menu_item 1 '查看最近 50 行'
+      menu_item 2 '查看最近 200 行'
+      menu_item 3 '实时跟踪日志 (Ctrl+C 停止返回)'
+      menu_item 4 '仅查看警告与错误 (最近 100 条)'
+      menu_item 0 '返回上一级'
+      choose 4 '选择查看方式' 1 || break
+      mode=$answer
 
-    local -a units=()
-    if [[ $unit == ALL ]]; then
-      units=(-u vps-sub-meter.service -u vps-sub-meter-xray.service -u vps-sub-meter-singbox.service -u vps-sub-meter-argo.service -u vps-sub-meter-cert-renew.service)
+      local -a units=()
+      if [[ $unit == ALL ]]; then
+        units=(-u vps-sub-meter.service -u vps-sub-meter-xray.service -u vps-sub-meter-singbox.service -u vps-sub-meter-argo.service -u vps-sub-meter-cert-renew.service)
+      else
+        units=(-u "$unit")
+      fi
+
+      clear_screen
+      case $mode in
+        1)
+          journalctl "${units[@]}" -n 50 --no-pager || true
+          pause_if_interactive
+          ;;
+        2)
+          if "$interactive" && command -v less >/dev/null 2>&1; then
+            journalctl "${units[@]}" -n 200 --no-pager | less -R +G || true
+          else
+            journalctl "${units[@]}" -n 200 --no-pager || true
+            pause_if_interactive
+          fi
+          ;;
+        3)
+          printf '正在实时跟踪 %s 日志，按 Ctrl+C 停止并返回...\n\n' "$label" >&2
+          trap ':' INT
+          journalctl "${units[@]}" -n 30 -f || true
+          if "$interactive"; then
+            trap 'cleanup; exit 130' INT
+          else
+            trap - INT
+          fi
+          printf '\n' >&2
+          pause_if_interactive
+          ;;
+        4)
+          journalctl "${units[@]}" -p warning -n 100 --no-pager || true
+          pause_if_interactive
+          ;;
+      esac
+    done
+  done
+}
+
+argo_ips_preview() {
+  local cfg=$1 file_raw file_path
+  if [[ -f $script_dir/argo.sh ]]; then
+    local out
+    out=$(VSM_ROOT="$root" bash "$script_dir/argo.sh" ips-show 2>/dev/null || true)
+    if [[ -n $out ]]; then
+      awk '
+        { lines[NR] = $0 }
+        END {
+          limit = (NR > 6 ? 5 : NR)
+          for (i = 1; i <= limit; i++) {
+            printf "%s%s", (i > 1 ? "、" : ""), lines[i]
+          }
+          if (NR > 6) printf " 等共 %d 个", NR
+        }
+      ' <<<"$out"
     else
-      units=(-u "$unit")
+      printf '（暂无，仅使用隧道域名）'
     fi
+    return 0
+  fi
+  file_raw=$(jq -r '.argo.preferred_ips_file // "/etc/vps-sub-meter/argo-ips.txt"' <<<"$cfg")
+  file_path=$( [[ $root == / ]] && printf '%s' "$file_raw" || printf '%s/%s' "$prefix" "${file_raw#/}" )
+  if [[ -s $file_path ]]; then
+    grep -vE '^[[:space:]]*(#|$)' "$file_path" | awk '
+      { lines[NR] = $0 }
+      END {
+        limit = (NR > 6 ? 5 : NR)
+        for (i = 1; i <= limit; i++) {
+          printf "%s%s", (i > 1 ? "、" : ""), lines[i]
+        }
+        if (NR > 6) printf " 等共 %d 个", NR
+      }
+    ' || printf '（暂无，仅使用隧道域名）'
+  else
+    printf '（暂无，仅使用隧道域名）'
+  fi
+}
 
-    clear_screen
-    case $mode in
-      1)
-        journalctl "${units[@]}" -n 50 --no-pager || true
+argo_ips_validate_and_write() {
+  local raw_input=$1 ips_file_raw=$2 ips_file_path
+  ips_file_path=$( [[ $root == / ]] && printf '%s' "$ips_file_raw" || printf '%s/%s' "$prefix" "${ips_file_raw#/}" )
+  if [[ -f $script_dir/argo.sh ]]; then
+    if [[ $raw_input == '清空' ]]; then
+      VSM_ROOT="$root" bash "$script_dir/argo.sh" ips-clear
+    else
+      VSM_ROOT="$root" bash "$script_dir/argo.sh" ips-set <<<"$raw_input"
+    fi
+    return $?
+  fi
+  # 极简回退（仅当脚本目录下不存在 argo.sh 时使用）
+  local dir tmp tok ip_part cc_part
+  dir=$(dirname "$ips_file_path")
+  mkdir -p "$dir"
+  if [[ $raw_input == '清空' ]]; then
+    tmp=$(mktemp "${dir}/.vsm-argo-ips.XXXXXX")
+    printf '# Argo 优选 IP 列表\n' >"$tmp"
+    chmod 0644 "$tmp"
+    mv -fT "$tmp" "$ips_file_path"
+    return 0
+  fi
+  local norm=${raw_input//,/ }
+  norm=${norm//，/ }
+  local -a toks=() entries=()
+  read -r -a toks <<<"$norm"
+  for tok in "${toks[@]}"; do
+    [[ -n $tok ]] || continue
+    ip_part=${tok%%#*}
+    cc_part=${tok#*#}
+    [[ $tok == *#* ]] || cc_part=''
+    if [[ ! $ip_part =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+      printf 'Argo 优选 IP 必须是公网 IPv4 地址: %s\n' "$tok" >&2
+      return 2
+    fi
+    if [[ $ip_part =~ ^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]]; then
+      printf 'Argo 优选 IP 必须是公网 IPv4 地址: %s\n' "$tok" >&2
+      return 2
+    fi
+    if [[ $cc_part =~ ^[A-Za-z]{2}$ ]]; then
+      entries+=("${ip_part}#${cc_part^^}")
+    else
+      entries+=("$ip_part")
+    fi
+  done
+  [[ ${#entries[@]} -gt 0 ]] || { printf '请输入至少一个 Argo 优选 IP\n' >&2; return 2; }
+  tmp=$(mktemp "${dir}/.vsm-argo-ips.XXXXXX")
+  printf '# Argo 优选 IP 列表\n' >"$tmp"
+  printf '%s\n' "${entries[@]}" >>"$tmp"
+  chmod 0644 "$tmp"
+  mv -fT "$tmp" "$ips_file_path"
+}
+
+manage_argo() {
+  require_initialized || return 1
+  local current enabled td_cur sd_cur default_sd token reuse_token has_saved_token td sd updated rc confirm_label ips_file_raw ip_action preview
+  local token_file=$prefix/etc/cloudflared/vps-sub-meter-argo.token
+  while true; do
+    token=''
+    reuse_token=0
+    has_saved_token=0
+    rc=0
+    confirm_label='确认更新 Argo 优选 IP'
+    menu_heading '管理 Argo 隧道'
+    current=$(vsm config show) || { pause_if_interactive '按回车返回主菜单'; return 1; }
+    enabled=$(jq -r '.argo.enabled' <<<"$current") || return 1
+    td_cur=$(jq -r '.argo.tunnel_domain' <<<"$current") || return 1
+    sd_cur=$(jq -r '.argo.sub_domain' <<<"$current") || return 1
+    ips_file_raw=$(jq -r '.argo.preferred_ips_file // "/etc/vps-sub-meter/argo-ips.txt"' <<<"$current") || return 1
+    if [[ -s $token_file ]] && [[ -n $(tr -d '[:space:]' <"$token_file") ]]; then has_saved_token=1; fi
+    printf '当前 Argo 状态: %s' "$([[ $enabled == true ]] && printf '已启用' || printf '未启用')" >&2
+    if [[ -n $td_cur ]]; then
+      printf ' (tunnel=%s, sub=%s)' "$td_cur" "${sd_cur:-$td_cur}" >&2
+    fi
+    if ((has_saved_token)); then
+      printf ' [已保存 Token]' >&2
+    fi
+    printf '\n' >&2
+    local cf_line="cloudflared : ${CUR_CF_VER}"
+    if [[ -n $LATEST_CF_VER ]]; then
+      cf_line+="  |  GitHub 最新: ${LATEST_CF_VER}"
+      if ((HAS_CF_UPDATE)); then
+        cf_line+=" $(paint '1;33' '(可更新)')"
+      fi
+    fi
+    printf '%s\n' "$cf_line" >&2
+    preview=$(argo_ips_preview "$current")
+    printf '优选 IP 文件: %s\n' "$ips_file_raw" >&2
+    printf '当前优选 IP : %s\n' "$preview" >&2
+
+    printf '\n'
+    menu_item 1 '配置并启用'
+    menu_item 2 '停用'
+    menu_item 3 '检查本机与公网订阅'
+    menu_item 4 '更新回源规则'
+    menu_item 5 '更新优选 IP（写入文件并自动识别国家）'
+    menu_item 0 '返回主菜单'
+    choose 5 '选择 Argo 操作' 0 || return 0
+    case $answer in
+      1|5)
+        updated=$current
+        ip_action=''
+        if [[ $answer == 1 ]]; then
+          if ((has_saved_token)); then
+            ask_tunnel_token 'Cloudflare Tunnel Token（回车沿用已保存 Token，0 返回）' || continue
+          else
+            ask_tunnel_token || continue
+          fi
+          token=$answer
+          if [[ -z $token ]]; then
+            if ((has_saved_token)); then
+              reuse_token=1
+            else
+              printf 'Tunnel Token 不能为空。\n' >&2
+              pause_if_interactive
+              continue
+            fi
+          fi
+          ask 'Argo 节点接入域名 (WebSocket)' "$td_cur" || continue
+          td=$answer
+          if [[ -z $td ]]; then
+            printf 'tunnel_domain 不能为空。\n' >&2
+            pause_if_interactive
+            continue
+          fi
+          default_sd=$sd_cur
+          if [[ -z $default_sd || $default_sd == "$td_cur" ]]; then default_sd=$td; fi
+          ask 'Argo 订阅域名 (可与节点域名相同，需指向本隧道)' "$default_sd" || continue
+          sd=${answer:-$td}
+          updated=$(jq -c --arg td "$td" --arg sd "$sd" \
+            '.argo.enabled = true | .argo.tunnel_domain = $td | .argo.sub_domain = $sd | del(.argo.preferred_ips)' <<<"$current") || return 1
+          confirm_label='确认写入 Argo 配置并生效'
+        fi
+        printf '%s\n' '可输入多个公网 IPv4（支持 IP#HK 格式或自动查 GeoIP 补全国家），用逗号或空格分隔。' \
+          '直接回车保留当前文件，输入「清空」仅使用隧道域名。' >&2
+        ask 'Argo 优选 IP（0 返回）' || continue
+        ip_action=$answer
+        if [[ -z $ip_action && $answer == '' && -z $token && $reuse_token -eq 0 ]]; then
+          # 仅选项 5 且直接回车时无需修改
+          continue
+        fi
+        if [[ -n $ip_action ]]; then
+          local ips_file_path_chk old_ips_bak='' had_old_ips=0
+          ips_file_path_chk=$( [[ $root == / ]] && printf '%s' "$ips_file_raw" || printf '%s/%s' "$prefix" "${ips_file_raw#/}" )
+          if [[ -f $ips_file_path_chk ]]; then
+            had_old_ips=1
+            old_ips_bak=$(mktemp)
+            cp -p "$ips_file_path_chk" "$old_ips_bak"
+          fi
+          if ! argo_ips_validate_and_write "$ip_action" "$ips_file_raw"; then
+            [[ -n $old_ips_bak ]] && rm -f "$old_ips_bak"
+            pause_if_interactive
+            continue
+          fi
+          updated=$(jq -c 'del(.argo.preferred_ips)' <<<"$updated") || { [[ -n $old_ips_bak ]] && rm -f "$old_ips_bak"; return 1; }
+          if ! confirm "$confirm_label" 1; then
+            if ((had_old_ips)); then
+              mv -f "$old_ips_bak" "$ips_file_path_chk"
+            else
+              rm -f "$ips_file_path_chk"
+            fi
+            continue
+          fi
+          [[ -n $old_ips_bak ]] && rm -f "$old_ips_bak"
+        else
+          confirm "$confirm_label" 1 || continue
+        fi
+        vsm config apply <<<"$updated" || rc=$?
+        if ((rc == 0)) && [[ $root == / && -f $script_dir/argo.sh ]]; then
+          if [[ -n $token ]]; then
+            bash "$script_dir/argo.sh" setup --token-stdin <<<"$token" || rc=$?
+          elif ((reuse_token)); then
+            bash "$script_dir/argo.sh" setup --reuse-token || rc=$?
+          fi
+        fi
         pause_if_interactive
         ;;
       2)
-        if "$interactive" && command -v less >/dev/null 2>&1; then
-          journalctl "${units[@]}" -n 200 --no-pager | less -R +G || true
-        else
-          journalctl "${units[@]}" -n 200 --no-pager || true
+        confirm '确认停用 Argo 隧道并重新应用配置' 2 || continue
+        updated=$(jq -c '.argo.enabled = false' <<<"$current") || return 1
+        vsm config apply <<<"$updated" || rc=$?
+        if ((rc == 0)) && [[ $root == / && -f $script_dir/argo.sh ]]; then
+          bash "$script_dir/argo.sh" disable || true
+        fi
+        pause_if_interactive
+        ;;
+      3)
+        if [[ $enabled != true ]]; then
+          printf 'Argo 隧道尚未启用。\n' >&2
+          pause_if_interactive
+          continue
+        fi
+        if [[ $root == / ]]; then
+          bash "$script_dir/argo.sh" check || true
           pause_if_interactive
         fi
         ;;
-      3)
-        printf '正在实时跟踪 %s 日志，按 Ctrl+C 停止并返回...\n\n' "$label" >&2
-        trap ':' INT
-        journalctl "${units[@]}" -n 30 -f || true
-        if "$interactive"; then
-          trap 'cleanup; exit 130' INT
-        else
-          trap - INT
-        fi
-        printf '\n' >&2
-        pause_if_interactive
-        ;;
       4)
-        journalctl "${units[@]}" -p warning -n 100 --no-pager || true
-        pause_if_interactive
+        if [[ $enabled != true ]]; then
+          printf 'Argo 隧道尚未启用。\n' >&2
+          pause_if_interactive
+          continue
+        fi
+        confirm '确认重新生成 Cloudflared 回源规则' 2 || continue
+        if [[ $root == / ]]; then
+          bash "$script_dir/argo.sh" refresh --require-token || rc=$?
+          pause_if_interactive
+        fi
         ;;
     esac
   done
 }
 
-manage_argo() {
-  require_initialized || return 1
-  local current enabled td_cur sd_cur default_sd token='' reuse_token=0 has_saved_token=0 td sd updated rc=0 confirm_label='确认更新 Argo 优选 IP'
-  local token_file=$prefix/etc/cloudflared/vps-sub-meter-argo.token
-  menu_heading '管理 Argo 隧道'
-  current=$(vsm config show) || { pause_if_interactive; return 1; }
-  enabled=$(jq -r '.argo.enabled' <<<"$current") || return 1
-  td_cur=$(jq -r '.argo.tunnel_domain' <<<"$current") || return 1
-  sd_cur=$(jq -r '.argo.sub_domain' <<<"$current") || return 1
-  if [[ -s $token_file ]] && [[ -n $(tr -d '[:space:]' <"$token_file") ]]; then has_saved_token=1; fi
-  printf '当前 Argo 状态: %s' "$([[ $enabled == true ]] && printf '已启用' || printf '未启用')" >&2
-  if [[ -n $td_cur ]]; then
-    printf ' (tunnel=%s, sub=%s)' "$td_cur" "${sd_cur:-$td_cur}" >&2
-  fi
-  if ((has_saved_token)); then
-    printf ' [已保存 Token]' >&2
-  fi
-  printf '\n' >&2
-  jq -r '.argo | "当前 Argo 优选 IP：" +
-    (if .preferred_ips == null then "从文件读取（\(.preferred_ips_file)）"
-     elif .preferred_ips == [] then "仅使用隧道域名"
-     else (.preferred_ips | join("、")) end)' <<<"$current" >&2 || return 1
-
-  printf '\n'
-  menu_item 1 '配置并启用'
-  menu_item 2 '停用'
-  menu_item 3 '检查本机与公网订阅'
-  menu_item 4 '更新回源规则'
-  menu_item 5 '更新优选 IP'
-  menu_item 0 '返回主菜单'
-  choose 5 '选择 Argo 操作' 0 || return 0
-  case $answer in
-    1|5)
-      updated=$current
-      if [[ $answer == 1 ]]; then
-        if ((has_saved_token)); then
-          ask_tunnel_token 'Cloudflare Tunnel Token（回车沿用已保存 Token，0 返回）' || return 0
-        else
-          ask_tunnel_token || return 0
-        fi
-        token=$answer
-        if [[ -z $token ]]; then
-          if ((has_saved_token)); then
-            reuse_token=1
-          else
-            printf 'Tunnel Token 不能为空。\n' >&2
-            pause_if_interactive
-            return 1
-          fi
-        fi
-        ask 'Argo 节点接入域名 (WebSocket)' "$td_cur" || return 0
-        td=$answer
-        if [[ -z $td ]]; then
-          printf 'tunnel_domain 不能为空。\n' >&2
-          pause_if_interactive
-          return 1
-        fi
-        default_sd=$sd_cur
-        if [[ -z $default_sd || $default_sd == "$td_cur" ]]; then default_sd=$td; fi
-        ask 'Argo 订阅域名 (可与节点域名相同，需指向本隧道)' "$default_sd" || return 0
-        sd=${answer:-$td}
-        updated=$(jq -c --arg td "$td" --arg sd "$sd" \
-          '.argo.enabled = true | .argo.tunnel_domain = $td | .argo.sub_domain = $sd' <<<"$current") || return 1
-        confirm_label='确认写入 Argo 配置并生效'
-      fi
-      printf '%s\n' '可输入多个公网 IPv4，用逗号或空格分隔。' \
-        '回车保留，输入「清空」仅用隧道域名，输入「文件」从文件读取。' >&2
-      ask 'Argo 优选 IP（0 返回）' || return 0
-      [[ -n $answer || -n $token || $reuse_token -eq 1 ]] || return 0
-      if ! updated=$(jq -c --rawfile input <(printf '%s' "$answer") '
-        if $input == "" then .
-        elif $input == "清空" then .argo.preferred_ips = []
-        elif $input == "文件" then del(.argo.preferred_ips)
-        else
-          ($input | gsub("[,，[:space:]]+"; " ") | split(" ") | map(select(length > 0))) as $ips |
-          if $ips == [] then error("请输入至少一个 Argo 优选 IP")
-          else .argo.preferred_ips = $ips end
-        end' <<<"$updated"); then
-        pause_if_interactive
-        return 1
-      fi
-      confirm "$confirm_label" 1 || return 0
-      vsm config apply <<<"$updated" || rc=$?
-      if ((rc == 0)) && [[ $root == / && -f $script_dir/argo.sh ]]; then
-        if [[ -n $token ]]; then
-          bash "$script_dir/argo.sh" setup --token-stdin <<<"$token" || rc=$?
-        elif ((reuse_token)); then
-          bash "$script_dir/argo.sh" setup --reuse-token || rc=$?
-        fi
-      fi
-      pause_if_interactive
-      return "$rc"
-      ;;
-    2)
-      confirm '确认停用 Argo 隧道并重新应用配置' 2 || return 0
-      updated=$(jq -c '.argo.enabled = false' <<<"$current") || return 1
-      vsm config apply <<<"$updated" || rc=$?
-      if ((rc == 0)) && [[ $root == / && -f $script_dir/argo.sh ]]; then
-        bash "$script_dir/argo.sh" disable || true
-      fi
-      pause_if_interactive
-      return "$rc"
-      ;;
-    3)
-      if [[ $enabled != true ]]; then
-        printf 'Argo 隧道尚未启用。\n' >&2
-        pause_if_interactive
-        return 1
-      fi
-      if [[ $root == / ]]; then
-        bash "$script_dir/argo.sh" check || true
-        pause_if_interactive
-      fi
-      ;;
-    4)
-      if [[ $enabled != true ]]; then
-        printf 'Argo 隧道尚未启用。\n' >&2
-        pause_if_interactive
-        return 1
-      fi
-      confirm '确认重新生成 Cloudflared 回源规则' 2 || return 0
-      if [[ $root == / ]]; then
-        bash "$script_dir/argo.sh" refresh --require-token || rc=$?
-        pause_if_interactive
-        return "$rc"
-      fi
-      ;;
-  esac
-}
-
 manage_domain() {
   require_initialized || return 1
-  local current cur_domain cur_mode acme_port https_port new_domain email='' candidate mode sni cert_src ext_cert='' ext_key='' rc=0
-  menu_heading '域名与 HTTPS'
-  current=$(vsm config show) || { pause_if_interactive; return 1; }
-  cur_domain=$(jq -r '.domain | gsub("^\\s+|\\s+$"; "")' <<<"$current") || return 1
-  cur_mode=$(jq -r '.server.cert_mode // "auto"' <<<"$current") || return 1
-  acme_port=$(jq -r '.server.acme_port' <<<"$current") || return 1
-  https_port=$(jq -r '.server.https_port' <<<"$current") || return 1
+  local current cur_domain cur_mode acme_port https_port new_domain email candidate mode sni cert_src ext_cert ext_key rc
+  while true; do
+    email=''
+    ext_cert=''
+    ext_key=''
+    rc=0
+    menu_heading '域名与 HTTPS'
+    current=$(vsm config show) || { pause_if_interactive '按回车返回主菜单'; return 1; }
+    cur_domain=$(jq -r '.domain | gsub("^\\s+|\\s+$"; "")' <<<"$current") || return 1
+    cur_mode=$(jq -r '.server.cert_mode // "auto"' <<<"$current") || return 1
+    acme_port=$(jq -r '.server.acme_port' <<<"$current") || return 1
+    https_port=$(jq -r '.server.https_port' <<<"$current") || return 1
 
-  if is_ip_host "$cur_domain" || [[ $cur_mode == ip ]]; then
-    printf '当前状态: 未配置域名（明文 HTTP 模式，存在泄露风险）\n' >&2
-  elif [[ $cur_mode == external ]]; then
-    printf '当前域名: %s（HTTPS 外部证书模式，端口 %s）\n' "$cur_domain" "$https_port" >&2
-  else
-    printf '当前域名: %s（HTTPS ACME 托管模式，端口 %s）\n' "$cur_domain" "$https_port" >&2
-  fi
+    if is_ip_host "$cur_domain" || [[ $cur_mode == ip ]]; then
+      printf '当前状态: 未配置域名（明文 HTTP 模式，存在泄露风险）\n' >&2
+    elif [[ $cur_mode == external ]]; then
+      printf '当前域名: %s（HTTPS 外部证书模式，端口 %s）\n' "$cur_domain" "$https_port" >&2
+    else
+      printf '当前域名: %s（HTTPS ACME 托管模式，端口 %s）\n' "$cur_domain" "$https_port" >&2
+    fi
 
-  printf '\n'
-  menu_item 1 '绑定 / 更换域名 (ACME 托管证书)'
-  menu_item 2 '绑定 / 切换为外部证书模式（共用 80/443 网站推荐）'
-  menu_item 3 '同步/续期 ACME 证书 或 更新外部证书'
-  menu_item 0 '返回主菜单'
-  choose 3 '选择域名操作' 1 || return 0
-  case $answer in
-    1)
-      ask '输入已解析到本机的域名（用于启用 HTTPS）' "$cur_domain" || return 0
-      new_domain=$answer
-      if is_ip_host "$new_domain"; then
-        printf '请输入有效域名（不能为纯 IP），以签发 TLS 证书并启用 HTTPS。\n' >&2
-        pause_if_interactive
-        return 1
-      fi
-      ask '证书账户邮箱（首次安装 acme.sh 时使用，回车跳过）' '' || return 0
-      email=$answer
-      if ! candidate=$(vsm config prepare --domain="$new_domain" --cert-mode=acme --ports=keep); then
-        pause_if_interactive
-        return 1
-      fi
-      local base_rev=''
-      base_rev=$(jq -r '.base_revision // ""' <<<"$candidate") || return 1
-      mode=$(jq -r '.mode' <<<"$candidate") || return 1
-      sni=$(jq -r '.tls_sni' <<<"$candidate") || return 1
-      acme_port=$(jq -r '.config.server.acme_port' <<<"$candidate") || return 1
-      https_port=$(jq -r '.config.server.https_port' <<<"$candidate") || return 1
-      printf '订阅模式：%s  订阅域名：%s\n' "$mode" "$sni" >&2
-      confirm '确认保存域名配置、签发/同步 TLS 证书并启用 HTTPS' 1 || return 0
-      if [[ $root == / ]]; then
-        "$script_dir/net.sh" sync-ufw "${acme_port}/tcp" "${https_port}/tcp" || true
-        "$script_dir/cert.sh" issue "$sni" "$email" || rc=$?
-      fi
-      if ((rc == 0)); then
-        jq -c '.config' <<<"$candidate" | vsm config apply --if-revision "$base_rev" || rc=$?
-      fi
-      pause_if_interactive
-      return "$rc"
-      ;;
-    2)
-      ask '输入已解析到本机的域名' "$cur_domain" || return 0
-      new_domain=$answer
-      if is_ip_host "$new_domain"; then
-        printf '请输入有效域名（不能为纯 IP）。\n' >&2
-        pause_if_interactive
-        return 1
-      fi
-      local suggested_https=$https_port
-      [[ $suggested_https == 443 ]] && suggested_https=8443
-      ask_port '订阅 HTTPS 监听端口（避开现有网站 443）' "$suggested_https" || return 0
-      https_port=$answer
-      ext_cert=$(jq -r '.server.external_cert_path // ""' <<<"$current") || return 1
-      ext_key=$(jq -r '.server.external_key_path // ""' <<<"$current") || return 1
-      ask '外部证书 fullchain PEM 路径' "${ext_cert:-/etc/letsencrypt/live/${new_domain}/fullchain.pem}" || return 0
-      ext_cert=$answer
-      ask '外部私钥 privkey PEM 路径' "${ext_key:-/etc/letsencrypt/live/${new_domain}/privkey.pem}" || return 0
-      ext_key=$answer
-      local reality_args=() reality_port
-      if jq -e '.nodes.vless_reality_pqc.enabled' <<<"$current" >/dev/null; then
-        reality_port=$(jq -r '.nodes.vless_reality_pqc.port' <<<"$current") || return 1
-        [[ $reality_port == 443 ]] && reality_port=24443
-        ask_port 'REALITY 监听端口' "$reality_port" || return 0
-        reality_args=("--port=vless_reality_pqc=$answer")
-      fi
-      if ! candidate=$(vsm config prepare --domain="$new_domain" --cert-mode=external --https-port="$https_port" \
-        --external-cert="$ext_cert" --external-key="$ext_key" --ports=keep "${reality_args[@]}"); then
-        pause_if_interactive
-        return 1
-      fi
-      local base_rev=''
-      base_rev=$(jq -r '.base_revision // ""' <<<"$candidate") || return 1
-      mode=$(jq -r '.mode' <<<"$candidate") || return 1
-      sni=$(jq -r '.tls_sni' <<<"$candidate") || return 1
-      cert_src=$(jq -r '.plan.cert_source // "external"' <<<"$candidate") || cert_src='external'
-      printf '订阅模式：%s  证书来源：%s  URL：https://%s:%s/sub/...\n' "$mode" "$cert_src" "$sni" "$https_port" >&2
-      print_port_conflicts "$candidate" || return 1
-      confirm '确认校验并导入外部证书、关闭 ACME 监听并应用 HTTPS 配置' 1 || return 0
-      if ((rc == 0)); then
-        jq -c '.config' <<<"$candidate" | vsm config apply --if-revision "$base_rev" || rc=$?
-      fi
-      pause_if_interactive
-      return "$rc"
-      ;;
-    3)
-      if is_ip_host "$cur_domain" || [[ $cur_mode == ip ]]; then
-        printf '尚未配置域名，请先选择 1 或 2 绑定域名。\n' >&2
-        pause_if_interactive
-        return 1
-      fi
-      if [[ $cur_mode == external ]]; then
-        ext_cert=$(jq -r '.server.external_cert_path // ""' <<<"$current") || return 1
-        ext_key=$(jq -r '.server.external_key_path // ""' <<<"$current") || return 1
-        ask '外部证书 fullchain PEM 路径' "${ext_cert:-/etc/letsencrypt/live/${cur_domain}/fullchain.pem}" || return 0
-        ext_cert=$answer
-        ask '外部私钥 privkey PEM 路径' "${ext_key:-/etc/letsencrypt/live/${cur_domain}/privkey.pem}" || return 0
-        ext_key=$answer
-        confirm "确认校验并导入外部证书 ($cur_domain)" 2 || return 0
-        if [[ $root == / ]]; then
-          "$script_dir/cert.sh" import-external "$cur_domain" "$ext_cert" "$ext_key" || rc=$?
+    printf '\n'
+    menu_item 1 '绑定 / 更换域名 (ACME 托管证书)'
+    menu_item 2 '绑定 / 切换为外部证书模式（共用 80/443 网站推荐）'
+    menu_item 3 '同步/续期 ACME 证书 或 更新外部证书'
+    menu_item 0 '返回主菜单'
+    choose 3 '选择域名操作' 1 || return 0
+    case $answer in
+      1)
+        ask '输入已解析到本机的域名（用于启用 HTTPS）' "$cur_domain" || continue
+        new_domain=$answer
+        if is_ip_host "$new_domain"; then
+          printf '请输入有效域名（不能为纯 IP），以签发 TLS 证书并启用 HTTPS。\n' >&2
           pause_if_interactive
-          return "$rc"
+          continue
         fi
-      else
-        confirm "确认检查并续期域名证书 ($cur_domain)" 2 || return 0
+        ask '证书账户邮箱（首次安装 acme.sh 时使用，回车跳过）' '' || continue
+        email=$answer
+        if ! candidate=$(vsm config prepare --domain="$new_domain" --cert-mode=acme --ports=keep); then
+          pause_if_interactive
+          continue
+        fi
+        local base_rev=''
+        base_rev=$(jq -r '.base_revision // ""' <<<"$candidate") || return 1
+        mode=$(jq -r '.mode' <<<"$candidate") || return 1
+        sni=$(jq -r '.tls_sni' <<<"$candidate") || return 1
+        acme_port=$(jq -r '.config.server.acme_port' <<<"$candidate") || return 1
+        https_port=$(jq -r '.config.server.https_port' <<<"$candidate") || return 1
+        printf '订阅模式：%s  订阅域名：%s\n' "$mode" "$sni" >&2
+        confirm '确认保存域名配置、签发/同步 TLS 证书并启用 HTTPS' 1 || continue
         if [[ $root == / ]]; then
           "$script_dir/net.sh" sync-ufw "${acme_port}/tcp" "${https_port}/tcp" || true
-          "$script_dir/cert.sh" renew "$cur_domain" || rc=$?
-          pause_if_interactive
-          return "$rc"
+          "$script_dir/cert.sh" issue "$sni" "$email" || rc=$?
         fi
-      fi
-      ;;
-  esac
+        if ((rc == 0)); then
+          jq -c '.config' <<<"$candidate" | vsm config apply --if-revision "$base_rev" || rc=$?
+        fi
+        pause_if_interactive
+        ;;
+      2)
+        ask '输入已解析到本机的域名' "$cur_domain" || continue
+        new_domain=$answer
+        if is_ip_host "$new_domain"; then
+          printf '请输入有效域名（不能为纯 IP）。\n' >&2
+          pause_if_interactive
+          continue
+        fi
+        local suggested_https=$https_port
+        [[ $suggested_https == 443 ]] && suggested_https=8443
+        ask_port '订阅 HTTPS 监听端口（避开现有网站 443）' "$suggested_https" || continue
+        https_port=$answer
+        ext_cert=$(jq -r '.server.external_cert_path // ""' <<<"$current") || return 1
+        ext_key=$(jq -r '.server.external_key_path // ""' <<<"$current") || return 1
+        ask '外部证书 fullchain PEM 路径' "${ext_cert:-/etc/letsencrypt/live/${new_domain}/fullchain.pem}" || continue
+        ext_cert=$answer
+        ask '外部私钥 privkey PEM 路径' "${ext_key:-/etc/letsencrypt/live/${new_domain}/privkey.pem}" || continue
+        ext_key=$answer
+        local reality_args=() reality_port
+        if jq -e '.nodes.vless_reality_pqc.enabled' <<<"$current" >/dev/null; then
+          reality_port=$(jq -r '.nodes.vless_reality_pqc.port' <<<"$current") || return 1
+          [[ $reality_port == 443 ]] && reality_port=24443
+          ask_port 'REALITY 监听端口' "$reality_port" || continue
+          reality_args=("--port=vless_reality_pqc=$answer")
+        fi
+        if ! candidate=$(vsm config prepare --domain="$new_domain" --cert-mode=external --https-port="$https_port" \
+          --external-cert="$ext_cert" --external-key="$ext_key" --ports=keep "${reality_args[@]}"); then
+          pause_if_interactive
+          continue
+        fi
+        local base_rev=''
+        base_rev=$(jq -r '.base_revision // ""' <<<"$candidate") || return 1
+        mode=$(jq -r '.mode' <<<"$candidate") || return 1
+        sni=$(jq -r '.tls_sni' <<<"$candidate") || return 1
+        cert_src=$(jq -r '.plan.cert_source // "external"' <<<"$candidate") || cert_src='external'
+        printf '订阅模式：%s  证书来源：%s  URL：https://%s:%s/sub/...\n' "$mode" "$cert_src" "$sni" "$https_port" >&2
+        print_port_conflicts "$candidate" || return 1
+        confirm '确认校验并导入外部证书、关闭 ACME 监听并应用 HTTPS 配置' 1 || continue
+        if ((rc == 0)); then
+          jq -c '.config' <<<"$candidate" | vsm config apply --if-revision "$base_rev" || rc=$?
+        fi
+        pause_if_interactive
+        ;;
+      3)
+        if is_ip_host "$cur_domain" || [[ $cur_mode == ip ]]; then
+          printf '尚未配置域名，请先选择 1 或 2 绑定域名。\n' >&2
+          pause_if_interactive
+          continue
+        fi
+        if [[ $cur_mode == external ]]; then
+          ext_cert=$(jq -r '.server.external_cert_path // ""' <<<"$current") || return 1
+          ext_key=$(jq -r '.server.external_key_path // ""' <<<"$current") || return 1
+          ask '外部证书 fullchain PEM 路径' "${ext_cert:-/etc/letsencrypt/live/${cur_domain}/fullchain.pem}" || continue
+          ext_cert=$answer
+          ask '外部私钥 privkey PEM 路径' "${ext_key:-/etc/letsencrypt/live/${cur_domain}/privkey.pem}" || continue
+          ext_key=$answer
+          confirm "确认校验并导入外部证书 ($cur_domain)" 2 || continue
+          if [[ $root == / ]]; then
+            "$script_dir/cert.sh" import-external "$cur_domain" "$ext_cert" "$ext_key" || rc=$?
+            pause_if_interactive
+          fi
+        else
+          confirm "确认检查并续期域名证书 ($cur_domain)" 2 || continue
+          if [[ $root == / ]]; then
+            "$script_dir/net.sh" sync-ufw "${acme_port}/tcp" "${https_port}/tcp" || true
+            "$script_dir/cert.sh" renew "$cur_domain" || rc=$?
+            pause_if_interactive
+          fi
+        fi
+        ;;
+    esac
+  done
 }
 
 manage_certificate() {
   require_initialized || return 1
-  local config domain cert_mode sni email acme_port https_port ext_cert='' ext_key='' last=1 rc=0
-  menu_heading '证书管理'
-  config=$(vsm config show) || { pause_if_interactive; return 1; }
-  domain=$(jq -r '.domain | gsub("^\\s+|\\s+$"; "")' <<<"$config") || return 1
-  cert_mode=$(jq -r '.server.cert_mode // "auto"' <<<"$config") || return 1
-  acme_port=$(jq -r '.server.acme_port' <<<"$config") || return 1
-  https_port=$(jq -r '.server.https_port' <<<"$config") || return 1
-  if is_ip_host "$domain" || [[ $cert_mode == ip ]]; then
-    sni=www.bing.com
-  else
-    sni=$domain
-  fi
-  printf '当前证书名称：%s  模式：%s\n' "$sni" "$cert_mode"
-  local status_args=(--root "$root")
-  if [[ $cert_mode == external ]]; then status_args+=(--external); fi
-  bash "$script_dir/cert.sh" status "${status_args[@]}" "$sni" || true
-  printf '\n'
-  if [[ $cert_mode == external ]] && ! is_ip_host "$domain"; then
-    menu_item 1 '校验并导入 / 更新外部证书'
+  local config domain cert_mode sni email acme_port https_port ext_cert ext_key last rc
+  while true; do
+    ext_cert=''
+    ext_key=''
     last=1
-  elif ! is_ip_host "$domain" && [[ $cert_mode != ip ]]; then
-    menu_item 1 '续期当前域名证书'
-    menu_item 2 '同步已有 ACME 证书'
-    menu_item 3 "申请或复用 Let's Encrypt 证书"
-    local auto_active=0 auto_label='启用自动续期 (systemd timer)'
-    if [[ $root == / ]] && command -v systemctl >/dev/null 2>&1 \
-      && systemctl is-active --quiet vps-sub-meter-cert-renew.timer 2>/dev/null; then
-      auto_active=1
-      auto_label='停用自动续期 (systemd timer)'
+    rc=0
+    menu_heading '证书管理'
+    config=$(vsm config show) || { pause_if_interactive '按回车返回主菜单'; return 1; }
+    domain=$(jq -r '.domain | gsub("^\\s+|\\s+$"; "")' <<<"$config") || return 1
+    cert_mode=$(jq -r '.server.cert_mode // "auto"' <<<"$config") || return 1
+    acme_port=$(jq -r '.server.acme_port' <<<"$config") || return 1
+    https_port=$(jq -r '.server.https_port' <<<"$config") || return 1
+    if is_ip_host "$domain" || [[ $cert_mode == ip ]]; then
+      sni=www.bing.com
+    else
+      sni=$domain
     fi
-    menu_item 4 "$auto_label"
-    last=4
-  else
-    menu_item 1 '检查并补齐 IP 模式的自签证书'
-  fi
-  menu_item 0 '返回主菜单'
-  choose "$last" '选择证书操作' 0 || return 0
-  case $answer in
-    1)
-      if [[ $cert_mode == external ]] && ! is_ip_host "$domain"; then
-        ext_cert=$(jq -r '.server.external_cert_path // ""' <<<"$config") || return 1
-        ext_key=$(jq -r '.server.external_key_path // ""' <<<"$config") || return 1
-        ask '外部证书 fullchain PEM 路径' "${ext_cert:-/etc/letsencrypt/live/${sni}/fullchain.pem}" || return 0
-        ext_cert=$answer
-        ask '外部私钥 privkey PEM 路径' "${ext_key:-/etc/letsencrypt/live/${sni}/privkey.pem}" || return 0
-        ext_key=$answer
-        confirm "确认校验并导入外部证书 ($sni)" 2 || return 0
-        if [[ $root == / ]]; then
-          bash "$script_dir/cert.sh" import-external "$sni" "$ext_cert" "$ext_key" || rc=$?
-          pause_if_interactive
-          return "$rc"
+    printf '当前证书名称：%s  模式：%s\n' "$sni" "$cert_mode"
+    local status_args=(--root "$root")
+    if [[ $cert_mode == external ]]; then status_args+=(--external); fi
+    bash "$script_dir/cert.sh" status "${status_args[@]}" "$sni" || true
+    printf '\n'
+    if [[ $cert_mode == external ]] && ! is_ip_host "$domain"; then
+      menu_item 1 '校验并导入 / 更新外部证书'
+      last=1
+    elif ! is_ip_host "$domain" && [[ $cert_mode != ip ]]; then
+      menu_item 1 '续期当前域名证书'
+      menu_item 2 '同步已有 ACME 证书'
+      menu_item 3 "申请或复用 Let's Encrypt 证书"
+      local auto_active=0 auto_label='启用自动续期 (systemd timer)'
+      if [[ $root == / ]] && command -v systemctl >/dev/null 2>&1 \
+        && systemctl is-active --quiet vps-sub-meter-cert-renew.timer 2>/dev/null; then
+        auto_active=1
+        auto_label='停用自动续期 (systemd timer)'
+      fi
+      menu_item 4 "$auto_label"
+      last=4
+    else
+      menu_item 1 '检查并补齐 IP 模式的自签证书'
+    fi
+    menu_item 0 '返回主菜单'
+    choose "$last" '选择证书操作' 0 || return 0
+    case $answer in
+      1)
+        if [[ $cert_mode == external ]] && ! is_ip_host "$domain"; then
+          ext_cert=$(jq -r '.server.external_cert_path // ""' <<<"$config") || return 1
+          ext_key=$(jq -r '.server.external_key_path // ""' <<<"$config") || return 1
+          ask '外部证书 fullchain PEM 路径' "${ext_cert:-/etc/letsencrypt/live/${sni}/fullchain.pem}" || continue
+          ext_cert=$answer
+          ask '外部私钥 privkey PEM 路径' "${ext_key:-/etc/letsencrypt/live/${sni}/privkey.pem}" || continue
+          ext_key=$answer
+          confirm "确认校验并导入外部证书 ($sni)" 2 || continue
+          if [[ $root == / ]]; then
+            bash "$script_dir/cert.sh" import-external "$sni" "$ext_cert" "$ext_key" || rc=$?
+            pause_if_interactive
+          fi
+        elif ! is_ip_host "$domain" && [[ $cert_mode != ip ]]; then
+          confirm '确认检查并续期证书' 2 || continue
+          if [[ $root == / ]]; then
+            "$script_dir/net.sh" sync-ufw "${acme_port}/tcp" "${https_port}/tcp" || true
+            bash "$script_dir/cert.sh" renew "$sni" || rc=$?
+            pause_if_interactive
+          fi
+        else
+          confirm '确认检查并补齐自签证书' 2 || continue
+          if [[ $root == / ]]; then
+            bash "$script_dir/cert.sh" self-signed "$sni" || rc=$?
+            if ((rc == 0)); then vsm apply || rc=$?; fi
+            if ((rc == 0)); then bash "$script_dir/cert.sh" reload "$sni" || rc=$?; fi
+            pause_if_interactive
+          fi
         fi
-      elif ! is_ip_host "$domain" && [[ $cert_mode != ip ]]; then
-        confirm '确认检查并续期证书' 2 || return 0
+        ;;
+      2)
+        confirm '确认同步已有证书' 2 || continue
+        if [[ $root == / ]]; then
+          bash "$script_dir/cert.sh" sync "$sni" || rc=$?
+          pause_if_interactive
+        fi
+        ;;
+      3)
+        ask '证书账户邮箱（首次安装 acme.sh 时使用，回车跳过）' '' || continue
+        email=$answer
+        confirm "确认申请或复用 Let's Encrypt 证书" 2 || continue
         if [[ $root == / ]]; then
           "$script_dir/net.sh" sync-ufw "${acme_port}/tcp" "${https_port}/tcp" || true
-          bash "$script_dir/cert.sh" renew "$sni" || rc=$?
+          bash "$script_dir/cert.sh" issue "$sni" "$email" || rc=$?
           pause_if_interactive
-          return "$rc"
         fi
-      else
-        confirm '确认检查并补齐自签证书' 2 || return 0
-        if [[ $root == / ]]; then
-          bash "$script_dir/cert.sh" self-signed "$sni" || rc=$?
-          if ((rc == 0)); then vsm apply || rc=$?; fi
-          if ((rc == 0)); then bash "$script_dir/cert.sh" reload "$sni" || rc=$?; fi
+        ;;
+      4)
+        if [[ $root != / ]]; then
+          printf '沙箱模式下不支持修改宿主机 systemd 定时器。\n' >&2
           pause_if_interactive
-          return "$rc"
+          continue
         fi
-      fi
-      ;;
-    2)
-      confirm '确认同步已有证书' 2 || return 0
-      if [[ $root == / ]]; then
-        bash "$script_dir/cert.sh" sync "$sni" || rc=$?
+        if ((auto_active)); then
+          confirm '确认停用证书自动续期定时器' 2 || continue
+          bash "$script_dir/cert.sh" auto-disable || rc=$?
+        else
+          confirm '确认启用证书自动续期定时器' 1 || continue
+          bash "$script_dir/cert.sh" auto-enable || rc=$?
+        fi
         pause_if_interactive
-        return "$rc"
-      fi
-      ;;
-    3)
-      ask '证书账户邮箱（首次安装 acme.sh 时使用，回车跳过）' '' || return 0
-      email=$answer
-      confirm "确认申请或复用 Let's Encrypt 证书" 2 || return 0
-      if [[ $root == / ]]; then
-        "$script_dir/net.sh" sync-ufw "${acme_port}/tcp" "${https_port}/tcp" || true
-        bash "$script_dir/cert.sh" issue "$sni" "$email" || rc=$?
-        pause_if_interactive
-        return "$rc"
-      fi
-      ;;
-    4)
-      if [[ $root != / ]]; then
-        printf '沙箱模式下不支持修改宿主机 systemd 定时器。\n' >&2
-        pause_if_interactive
-        return 0
-      fi
-      if ((auto_active)); then
-        confirm '确认停用证书自动续期定时器' 2 || return 0
-        bash "$script_dir/cert.sh" auto-disable || rc=$?
-      else
-        confirm '确认启用证书自动续期定时器' 1 || return 0
-        bash "$script_dir/cert.sh" auto-enable || rc=$?
-      fi
-      pause_if_interactive
-      return "$rc"
-      ;;
-  esac
+        ;;
+    esac
+  done
 }
 
 rotate_keys() {
@@ -2132,7 +2384,7 @@ rotate_keys() {
   confirm '确认轮换全部节点密钥，客户端需刷新订阅' 2 || return 0
   local rc=0
   vsm keys rotate --yes || rc=$?
-  pause_if_interactive
+  pause_if_interactive '按回车返回主菜单'
   return "$rc"
 }
 
@@ -2140,62 +2392,68 @@ apply_config() {
   require_initialized || return 1
   local rc=0
   vsm apply || rc=$?
-  pause_if_interactive
+  pause_if_interactive '按回车返回主菜单'
   return "$rc"
 }
 
 manage_traffic() {
   require_initialized || return 1
-  local current settings quota day time reset_tz display_tz upload download args=() rc=0
-
-  menu_heading '流量账期与校准'
-  menu_item 1 '设置月额度、重置时间与时区'
-  menu_item 2 '校准已用上传和下载流量'
-  menu_item 3 '立即保存当前流量账本'
-  menu_item 0 '返回主菜单'
-  choose 3 '选择流量操作' 0 || return 0
-  case $answer in
-    1)
-      current=$(vsm config show) || { pause_if_interactive; return 1; }
-      settings=$(jq -r '.traffic | [.monthly_gb, .reset_day, .reset_time, .reset_tz, .display_tz] | @tsv' <<<"$current") || return 1
+  local current settings quota day time reset_tz display_tz upload download args rc
+  while true; do
+    args=()
+    rc=0
+    menu_heading '流量账期与校准'
+    if current=$(vsm config show 2>/dev/null); then
+      settings=$(jq -r '.traffic | [.monthly_gb, .reset_day, .reset_time, .reset_tz, .display_tz] | @tsv' <<<"$current")
       IFS=$'\t' read -r quota day time reset_tz display_tz <<<"$settings"
-      ask '月流量上限 (GiB，0.0 表示不限)' "$quota" || return 0
-      [[ $answer == "$quota" ]] || args+=("--monthly-gib=$answer")
-      ask '每月重置日 (1-31)' "$day" || return 0
-      [[ $answer == "$day" ]] || args+=("--reset-day=$answer")
-      ask '重置时间 (HH:MM)' "$time" || return 0
-      [[ $answer == "$time" ]] || args+=("--reset-time=$answer")
-      ask '重置时区 (IANA，如 Asia/Shanghai)' "$reset_tz" || return 0
-      [[ $answer == "$reset_tz" ]] || args+=("--reset-tz=$answer")
-      ask '显示时区 (IANA，如 Asia/Shanghai)' "$display_tz" || return 0
-      [[ $answer == "$display_tz" ]] || args+=("--display-tz=$answer")
-      if [[ ${#args[@]} -eq 0 ]]; then
-        printf '流量设置未修改\n'
+      printf '当前账期: 月额度 %s GiB · 每月 %s 日 %s (%s) · 显示时区 %s\n\n' \
+        "$quota" "$day" "$time" "$reset_tz" "$display_tz" >&2
+    fi
+    menu_item 1 '设置月额度、重置时间与时区'
+    menu_item 2 '校准已用上传和下载流量'
+    menu_item 3 '立即保存当前流量账本'
+    menu_item 0 '返回主菜单'
+    choose 3 '选择流量操作' 0 || return 0
+    case $answer in
+      1)
+        current=$(vsm config show) || { pause_if_interactive; continue; }
+        settings=$(jq -r '.traffic | [.monthly_gb, .reset_day, .reset_time, .reset_tz, .display_tz] | @tsv' <<<"$current") || return 1
+        IFS=$'\t' read -r quota day time reset_tz display_tz <<<"$settings"
+        ask '月流量上限 (GiB，0.0 表示不限)' "$quota" || continue
+        [[ $answer == "$quota" ]] || args+=("--monthly-gib=$answer")
+        ask '每月重置日 (1-31)' "$day" || continue
+        [[ $answer == "$day" ]] || args+=("--reset-day=$answer")
+        ask '重置时间 (HH:MM)' "$time" || continue
+        [[ $answer == "$time" ]] || args+=("--reset-time=$answer")
+        ask '重置时区 (IANA，如 Asia/Shanghai)' "$reset_tz" || continue
+        [[ $answer == "$reset_tz" ]] || args+=("--reset-tz=$answer")
+        ask '显示时区 (IANA，如 Asia/Shanghai)' "$display_tz" || continue
+        [[ $answer == "$display_tz" ]] || args+=("--display-tz=$answer")
+        if [[ ${#args[@]} -eq 0 ]]; then
+          printf '流量设置未修改\n'
+          pause_if_interactive
+          continue
+        fi
+        confirm '确认保存流量设置' 2 || continue
+        vsm traffic configure "${args[@]}" || rc=$?
         pause_if_interactive
-        return 0
-      fi
-      confirm '确认保存流量设置' 2 || return 0
-      vsm traffic configure "${args[@]}" || rc=$?
-      pause_if_interactive
-      return "$rc"
-      ;;
-    2)
-      ask '已用客户端上传 (GiB，清零请输入 0.0)' || return 0
-      upload=$answer
-      ask '已用客户端下载 (GiB，清零请输入 0.0)' || return 0
-      download=$answer
-      confirm '确认覆盖本期已用上传和下载流量' 2 || return 0
-      vsm traffic set -- "$upload" "$download" || rc=$?
-      pause_if_interactive
-      return "$rc"
-      ;;
-    3)
-      confirm '确认立即保存流量账本' 2 || return 0
-      vsm traffic checkpoint || rc=$?
-      pause_if_interactive
-      return "$rc"
-      ;;
-  esac
+        ;;
+      2)
+        ask '已用客户端上传 (GiB，清零请输入 0.0)' || continue
+        upload=$answer
+        ask '已用客户端下载 (GiB，清零请输入 0.0)' || continue
+        download=$answer
+        confirm '确认覆盖本期已用上传和下载流量' 2 || continue
+        vsm traffic set -- "$upload" "$download" || rc=$?
+        pause_if_interactive
+        ;;
+      3)
+        confirm '确认立即保存流量账本' 2 || continue
+        vsm traffic checkpoint || rc=$?
+        pause_if_interactive
+        ;;
+    esac
+  done
 }
 
 main() {

@@ -564,6 +564,154 @@ fi
             state2 = (root / "var/lib/vps-sub-meter/host-state.json").read_text(encoding="utf-8")
             self.assertIn('"managed"', state2)
 
+    def test_ly_sh_cloudflared_version_cache_and_main_menu_update_notice(self):
+        ly_lines = (REPO_ROOT / "scripts/ly.sh").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(ly_lines[-1], "main")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ly_lib = root / "ly_lib.sh"
+            ly_lib.write_text("\n".join(ly_lines[:-1]) + "\n", encoding="utf-8", newline="\n")
+            fake_bin = root / "bin"
+            cache_dir = root / "cache"
+            fake_bin.mkdir(parents=True)
+            cache_dir.mkdir(parents=True)
+            ensure_test_jq(fake_bin)
+
+            cf_release = root / "cf-release"
+            cf_dev = root / "cf-dev"
+            cf_release.write_text(
+                "#!/usr/bin/env bash\necho 'cloudflared version 2026.11.2 (built 2026-11-18-1748 UTC)'\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            cf_dev.write_text(
+                "#!/usr/bin/env bash\necho 'cloudflared version DEV (built 2026-11-18)'\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+
+            opt_cf = root / "opt/cf/cloudflared"
+            managed_cf = root / "usr/local/lib/vps-sub-meter/bin/cloudflared"
+            global_cf = root / "usr/local/bin/cloudflared"
+            for p in (opt_cf, managed_cf, global_cf):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8", newline="\n")
+
+            host_state = root / "var/lib/vps-sub-meter/host-state.json"
+            host_state.parent.mkdir(parents=True, exist_ok=True)
+            host_state.write_text(
+                '{"cores":{"cloudflared":{"ownership":"external","bin":"/opt/cf/cloudflared"}}}\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+
+            root_b = to_bash_path(root)
+            ly_lib_b = to_bash_path(ly_lib)
+            fake_b = to_bash_path(fake_bin)
+            cache_b = to_bash_path(cache_dir)
+            cf_release_b = to_bash_path(cf_release)
+            cf_dev_b = to_bash_path(cf_dev)
+
+            res = run_bash(
+                f"""
+                chmod +x '{cf_release_b}' '{cf_dev_b}' '{to_bash_path(opt_cf)}' '{to_bash_path(managed_cf)}' '{to_bash_path(global_cf)}'
+                export PATH='{fake_b}':"$PATH"
+                export XDG_CACHE_HOME='{cache_b}'
+                set --
+                set +e
+                source '{ly_lib_b}'
+
+                # 1. extract_cf_version
+                v_rel=$(extract_cf_version '{cf_release_b}')
+                [[ $v_rel == '2026.11.2' ]] || {{ echo "unexpected release ver: $v_rel" >&2; exit 11; }}
+                v_dev=$(extract_cf_version '{cf_dev_b}' || true)
+                [[ -z $v_dev ]] || {{ echo "unexpected dev ver: $v_dev" >&2; exit 12; }}
+
+                # 2. read_version_cache (legacy cache missing cloudflared= vs fresh cache)
+                now=$(date +%s)
+                printf 'ts=%s\\nvsm=2.3.3\\nxray=26.11.9\\nsingbox=1.14.2\\nipv4=1.2.3.4\\n' "$now" >'{cache_b}/.vsm-ly-version-cache'
+                if read_version_cache; then
+                  echo "legacy cache without cloudflared key should be treated as stale" >&2
+                  exit 13
+                fi
+                printf 'ts=%s\\nvsm=2.3.3\\nxray=26.11.9\\nsingbox=1.14.2\\ncloudflared=2026.12.0\\nipv4=1.2.3.4\\n' "$now" >'{cache_b}/.vsm-ly-version-cache'
+                read_version_cache || {{ echo "fresh cache with cloudflared key should succeed" >&2; exit 14; }}
+                [[ $LATEST_CF_VER == '2026.12.0' ]] || {{ echo "unexpected LATEST_CF_VER: $LATEST_CF_VER" >&2; exit 15; }}
+
+                # 3. evaluate_update_flags
+                CUR_VSM_VER='2.3.3'
+                CUR_XRAY_VER='26.11.9'
+                CUR_SB_VER='1.14.2'
+                LATEST_VSM_VER='2.3.3'
+                LATEST_XRAY_VER='26.11.9'
+                LATEST_SB_VER='1.14.2'
+
+                CUR_CF_VER='2026.11.2'
+                LATEST_CF_VER='2026.12.0'
+                evaluate_update_flags
+                ((HAS_CF_UPDATE == 1)) || {{ echo "expected HAS_CF_UPDATE=1" >&2; exit 16; }}
+
+                LATEST_CF_VER='2026.11.2'
+                evaluate_update_flags
+                ((HAS_CF_UPDATE == 0)) || {{ echo "expected HAS_CF_UPDATE=0 when equal" >&2; exit 17; }}
+
+                LATEST_CF_VER='2026.12.0'
+                for skip_ver in '未安装' '未知'; do
+                  CUR_CF_VER=$skip_ver
+                  evaluate_update_flags
+                  ((HAS_CF_UPDATE == 0)) || {{ echo "expected HAS_CF_UPDATE=0 for $skip_ver" >&2; exit 18; }}
+                done
+
+                # 4. render_main_menu_body
+                interactive=true
+                color=false
+                TERM_COLS=120
+                TERM_LINES=40
+                DASH_INITIALIZED=0
+                VPS_INFO_LOADED=1
+
+                CUR_CF_VER='2026.11.2'
+                LATEST_CF_VER='2026.12.0'
+                SVC_ARGO_STATE='运行中'
+                evaluate_update_flags
+                out_upd=$(render_main_menu_body 0)
+                grep -Fq 'cloudflared: [运行中] v2026.11.2 → 新版 v2026.12.0' <<<"$out_upd" || {{ echo "missing update notice in:\n$out_upd" >&2; exit 19; }}
+
+                LATEST_CF_VER='2026.11.2'
+                evaluate_update_flags
+                out_cur=$(render_main_menu_body 0)
+                grep -Fq 'cloudflared: [运行中] v2026.11.2 (最新)' <<<"$out_cur" || {{ echo "missing latest badge in:\n$out_cur" >&2; exit 20; }}
+
+                CUR_CF_VER='未安装'
+                SVC_ARGO_STATE='未运行'
+                LATEST_CF_VER='2026.12.0'
+                evaluate_update_flags
+                out_none=$(render_main_menu_body 0)
+                grep -Fq 'cloudflared: [未运行] 未安装' <<<"$out_none" || {{ echo "missing uninstalled badge in:\n$out_none" >&2; exit 21; }}
+
+                # 5. resolve_cf_bin
+                root='{root_b}'
+                prefix='{root_b}'
+                p1=$(resolve_cf_bin)
+                [[ $p1 == '{root_b}/opt/cf/cloudflared' ]] || {{ echo "unexpected host-state bin: $p1" >&2; exit 22; }}
+
+                rm -f '{to_bash_path(opt_cf)}'
+                p2=$(resolve_cf_bin)
+                [[ $p2 == '{root_b}/usr/local/lib/vps-sub-meter/bin/cloudflared' ]] || {{ echo "unexpected managed bin: $p2" >&2; exit 23; }}
+
+                rm -f '{to_bash_path(managed_cf)}'
+                p3=$(resolve_cf_bin)
+                [[ $p3 == '{root_b}/usr/local/bin/cloudflared' ]] || {{ echo "unexpected global bin: $p3" >&2; exit 24; }}
+
+                rm -f '{to_bash_path(global_cf)}'
+                if resolve_cf_bin >/dev/null; then
+                  echo "expected resolve_cf_bin to fail when absent" >&2
+                  exit 25
+                fi
+                """,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -258,6 +258,283 @@ check_connector() {
   return "$ok"
 }
 
+resolve_preferred_ips_file() {
+  local raw='' vsm_bin="${prefix}/usr/local/bin/vps-sub-meter"
+  if [[ -x "$vsm_bin" ]] && command -v jq >/dev/null 2>&1; then
+    raw=$("$vsm_bin" --root "$VSM_ROOT" config show 2>/dev/null | jq -r '.argo.preferred_ips_file // empty' 2>/dev/null || true)
+  fi
+  raw=${raw:-/etc/vps-sub-meter/argo-ips.txt}
+  if [[ "$VSM_ROOT" == "/" ]]; then
+    printf '%s' "$raw"
+  else
+    printf '%s/%s' "$prefix" "${raw#/}"
+  fi
+}
+
+is_public_ipv4_str() {
+  local ip=${1-}
+  [[ $ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  local IFS=. a b c d
+  read -r a b c d <<<"$ip"
+  ((10#$a <= 255 && 10#$b <= 255 && 10#$c <= 255 && 10#$d <= 255)) || return 1
+  a=$((10#$a)); b=$((10#$b))
+  ((a != 0 && a != 10 && a != 127 && a < 240)) || return 1
+  ((a == 169 && b == 254)) && return 1
+  ((a == 172 && b >= 16 && b <= 31)) && return 1
+  ((a == 192 && b == 168)) && return 1
+  ((a == 100 && b >= 64 && b <= 127)) && return 1
+  ((a == 192 && b == 0 && 10#$c == 2)) && return 1
+  ((a == 198 && b == 51 && 10#$c == 100)) && return 1
+  ((a == 203 && b == 0 && 10#$c == 113)) && return 1
+  return 0
+}
+
+lookup_ip_country() {
+  local ip=${1:?} cc=''
+  [[ "$VSM_ROOT" == "/" ]] || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  cc=$(curl --disable --noproxy '*' --silent --connect-timeout 2 --max-time 3 \
+    "http://ip-api.com/json/${ip}?fields=status,countryCode" 2>/dev/null \
+    | jq -r 'if .status == "success" then (.countryCode // empty) else empty end' 2>/dev/null || true)
+  if [[ ! $cc =~ ^[A-Za-z]{2}$ ]]; then
+    cc=$(curl --disable --noproxy '*' --silent --connect-timeout 2 --max-time 3 \
+      "https://api.ip.sb/geoip/${ip}" 2>/dev/null \
+      | jq -r '.country_code // empty' 2>/dev/null || true)
+  fi
+  if [[ $cc =~ ^[A-Za-z]{2}$ ]]; then
+    printf '%s' "${cc^^}"
+  fi
+}
+
+lookup_ip_countries_batch() {
+  local -n _out_map=$1
+  shift
+  local -a ips=("$@")
+  [[ "$VSM_ROOT" == "/" ]] || return 0
+  ((${#ips[@]} > 0)) || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+
+  local idx=0 total=${#ips[@]} end payload resp q cc batch_ok=1
+  while ((idx < total)); do
+    end=$((idx + 100))
+    ((end > total)) && end=$total
+    payload=$(printf '%s\n' "${ips[@]:idx:end-idx}" | jq -R . | jq -sc 'map({query: .})') || { batch_ok=0; break; }
+    resp=$(curl --disable --noproxy '*' --silent --connect-timeout 3 --max-time 6 \
+      -H 'Content-Type: application/json' -d "$payload" \
+      'http://ip-api.com/batch?fields=query,status,countryCode' 2>/dev/null || true)
+    if [[ -n $resp ]] && jq -e 'type == "array"' >/dev/null 2>&1 <<<"$resp"; then
+      while IFS=$'\t' read -r q cc; do
+        if [[ -n $q && $cc =~ ^[A-Za-z]{2}$ ]]; then
+          _out_map[$q]=${cc^^}
+        fi
+      done < <(jq -r '.[] | select(.status == "success" and .query and .countryCode) | [.query, .countryCode] | @tsv' <<<"$resp" 2>/dev/null || true)
+    else
+      batch_ok=0
+      break
+    fi
+    idx=$end
+  done
+
+  if ((batch_ok == 0 && total <= 10)); then
+    local ip
+    for ip in "${ips[@]}"; do
+      [[ -n ${_out_map[$ip]+x} ]] && continue
+      cc=$(lookup_ip_country "$ip" || true)
+      [[ $cc =~ ^[A-Za-z]{2}$ ]] && _out_map[$ip]=${cc^^}
+    done
+  fi
+}
+
+parse_argo_ips_file() {
+  local file=${1:?}
+  [[ -r "$file" ]] || return 0
+  local -A seen=()
+  local line before_hash after_hash cc tok ip port_part
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line#$'\xef\xbb\xbf'}
+    line=${line%$'\r'}
+    line=${line#"${line%%[![:space:]]*}"}
+    [[ -n $line && $line != \#* ]] || continue
+    if [[ $line == *#* ]]; then
+      before_hash=${line%%#*}
+      after_hash=${line#*#}
+    else
+      before_hash=$line
+      after_hash=''
+    fi
+    before_hash=${before_hash//,/ }
+    before_hash=${before_hash//，/ }
+    local -a toks=()
+    read -r -a toks <<<"$before_hash"
+    local i=0 n=${#toks[@]}
+    while ((i < n)); do
+      tok=${toks[i]}
+      ip=$tok
+      if [[ $tok == *:* ]]; then
+        ip=${tok%%:*}
+        port_part=${tok#*:}
+        [[ $port_part =~ ^[0-9]+$ ]] && ((10#$port_part >= 1 && 10#$port_part <= 65535)) || { ((i += 1)); continue; }
+      fi
+      if is_public_ipv4_str "$ip" && [[ -z ${seen[$ip]+x} ]]; then
+        seen[$ip]=1
+        cc=''
+        if ((i + 1 < n)) && [[ ${toks[i + 1]} =~ ^[A-Za-z]{2}$ ]]; then
+          cc=${toks[i + 1]^^}
+          ((i += 1))
+        elif ((i + 1 == n)) && [[ -n $after_hash ]]; then
+          local c_trim=${after_hash#"${after_hash%%[![:space:]]*}"}
+          if [[ $c_trim =~ ^([A-Za-z]{2})($|[^A-Za-z0-9]) ]]; then
+            cc=${BASH_REMATCH[1]^^}
+          fi
+        fi
+        printf '%s\t%s\n' "${cc:-CF}" "$ip"
+      fi
+      ((i += 1))
+    done
+  done <"$file"
+}
+
+write_argo_ips_file() {
+  local file=${1:?}
+  shift
+  local dir tmp
+  dir=$(dirname "$file")
+  mkdir -p "$dir"
+  tmp=$(mktemp "${dir}/.vsm-argo-ips.XXXXXX")
+  {
+    printf '# Argo 优选 IP 列表（每行一个公网 IPv4，可带国家简写，如 104.16.0.1#HK）\n'
+    local entry
+    for entry in "$@"; do
+      printf '%s\n' "$entry"
+    done
+  } >"$tmp"
+  chmod 0644 "$tmp"
+  mv -fT "$tmp" "$file"
+}
+
+cmd_ips_show() {
+  local file
+  file=$(resolve_preferred_ips_file)
+  if [[ ! -s "$file" ]]; then
+    return 0
+  fi
+  local cc ip
+  while IFS=$'\t' read -r cc ip; do
+    [[ -n $ip ]] && printf '%s %s\n' "$cc" "$ip"
+  done < <(parse_argo_ips_file "$file")
+}
+
+cmd_ips_set() {
+  local no_geoip=0 append=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --no-geoip) no_geoip=1; shift ;;
+      --append) append=1; shift ;;
+      *) break ;;
+    esac
+  done
+  local raw_input=''
+  if [[ $# -gt 0 ]]; then
+    raw_input="$*"
+  elif [[ ! -t 0 ]]; then
+    raw_input=$(cat)
+  fi
+  raw_input=${raw_input//$'\r'/}
+  raw_input=${raw_input//$'\n'/ }
+  raw_input=${raw_input//,/ }
+  raw_input=${raw_input//，/ }
+
+  local file
+  file=$(resolve_preferred_ips_file)
+  local -A seen=()
+  local -a ordered_ips=()
+  local -A entry_cc=()
+  if ((append)) && [[ -s "$file" ]]; then
+    local old_cc old_ip
+    while IFS=$'\t' read -r old_cc old_ip; do
+      [[ -n $old_ip && -z ${seen[$old_ip]+x} ]] || continue
+      seen[$old_ip]=1
+      ordered_ips+=("$old_ip")
+      [[ $old_cc != CF ]] && entry_cc[$old_ip]=$old_cc
+    done < <(parse_argo_ips_file "$file")
+  fi
+
+  local -a tokens=() need_geoip=()
+  read -r -a tokens <<<"$raw_input"
+  local i=0 n=${#tokens[@]} tok ip_part cc_part=''
+  while ((i < n)); do
+    tok=${tokens[i]}
+    [[ -n $tok ]] || { ((i += 1)); continue; }
+    cc_part=''
+    if [[ $tok == *#* ]]; then
+      ip_part=${tok%%#*}
+      local raw_cc=${tok#*#}
+      if [[ $raw_cc =~ ^([A-Za-z]{2})($|[^A-Za-z0-9]) ]]; then
+        cc_part=${BASH_REMATCH[1]^^}
+      fi
+    else
+      ip_part=$tok
+      if ((i + 1 < n)) && [[ ${tokens[i + 1]} =~ ^[A-Za-z]{2}$ ]]; then
+        cc_part=${tokens[i + 1]^^}
+        ((i += 1))
+      fi
+    fi
+    local ip_only=$ip_part
+    if [[ $ip_part == *:* ]]; then
+      ip_only=${ip_part%%:*}
+      local p=${ip_part#*:}
+      if [[ ! $p =~ ^[0-9]+$ ]] || ((10#$p < 1 || 10#$p > 65535)); then
+        echo "Argo 优选 IP 必须是公网 IPv4 地址: $tok" >&2
+        return 2
+      fi
+    fi
+    if ! is_public_ipv4_str "$ip_only"; then
+      echo "Argo 优选 IP 必须是公网 IPv4 地址: $tok" >&2
+      return 2
+    fi
+    if [[ -z ${seen[$ip_only]+x} ]]; then
+      seen[$ip_only]=1
+      ordered_ips+=("$ip_only")
+      if [[ -n $cc_part ]]; then
+        entry_cc[$ip_only]=$cc_part
+      elif ((no_geoip == 0)); then
+        need_geoip+=("$ip_only")
+      fi
+    fi
+    ((i += 1))
+  done
+
+  if [[ ${#ordered_ips[@]} -eq 0 ]]; then
+    echo "请输入至少一个 Argo 优选 IP" >&2
+    return 2
+  fi
+
+  local -A geo_cc=()
+  if [[ $VSM_ROOT == / && $no_geoip -eq 0 && ${#need_geoip[@]} -gt 0 ]]; then
+    lookup_ip_countries_batch geo_cc "${need_geoip[@]}" || true
+  fi
+
+  local -a out_entries=()
+  local ip_item cc_val
+  for ip_item in "${ordered_ips[@]}"; do
+    cc_val=${entry_cc[$ip_item]:-${geo_cc[$ip_item]:-}}
+    if [[ -n $cc_val ]]; then
+      out_entries+=("${ip_item}#${cc_val}")
+    else
+      out_entries+=("$ip_item")
+    fi
+  done
+
+  write_argo_ips_file "$file" "${out_entries[@]}"
+}
+
+cmd_ips_clear() {
+  local file
+  file=$(resolve_preferred_ips_file)
+  write_argo_ips_file "$file"
+}
+
 case "$CMD" in
   setup)
     if [[ ${1:-} == --reuse-token ]]; then
@@ -314,8 +591,21 @@ case "$CMD" in
       systemctl disable --now "$ARGO_UNIT" 2>/dev/null || true
     fi
     ;;
+  ips-path)
+    resolve_preferred_ips_file
+    printf '\n'
+    ;;
+  ips-show)
+    cmd_ips_show
+    ;;
+  ips-set)
+    cmd_ips_set "$@"
+    ;;
+  ips-clear)
+    cmd_ips_clear
+    ;;
   *)
-    echo "用法: $0 {setup [--token-stdin|--reuse-token]|refresh [--require-token]|check|disable}" >&2
+    echo "用法: $0 {setup [--token-stdin|--reuse-token]|refresh [--require-token]|check|disable|ips-path|ips-show|ips-set [--no-geoip] [--append] ...|ips-clear}" >&2
     exit 2
     ;;
 esac

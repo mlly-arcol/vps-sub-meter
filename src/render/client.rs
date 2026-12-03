@@ -38,9 +38,56 @@ pub fn load_singbox_template(root: &Path) -> Result<Value, CompileError> {
     serde_json::from_str(&text).map_err(|e| CompileError::Format(format!("sing-box.json: {e}")))
 }
 
-pub fn load_argo_preferred_ips(root: &Path, config: &Config) -> Vec<String> {
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ArgoPreferredEntry {
+    pub ip: String,
+    pub country: Option<String>,
+}
+
+fn parse_public_ipv4_token(token: &str) -> Option<Ipv4Addr> {
+    let host = match token.split_once(':') {
+        Some((addr, port)) => {
+            if port.parse::<u16>().is_err() {
+                return None;
+            }
+            addr
+        }
+        None => token,
+    };
+    host.parse::<Ipv4Addr>()
+        .ok()
+        .filter(|&ip| is_public_ipv4(ip))
+}
+
+fn parse_country_code_token(token: &str) -> Option<String> {
+    let trimmed = token.trim();
+    if trimmed.len() == 2 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+        Some(trimmed.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+fn parse_country_from_comment(comment: &str) -> Option<String> {
+    let trimmed = comment.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let head = trimmed
+        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | ',' | '，' | '(' | '['))
+        .next()?;
+    parse_country_code_token(head)
+}
+
+pub fn load_argo_preferred_entries(root: &Path, config: &Config) -> Vec<ArgoPreferredEntry> {
     if let Some(ips) = &config.argo.preferred_ips {
-        return ips.iter().map(ToString::to_string).collect();
+        return ips
+            .iter()
+            .map(|ip| ArgoPreferredEntry {
+                ip: ip.to_string(),
+                country: None,
+            })
+            .collect();
     }
     let raw = config.argo.preferred_ips_file.trim();
     let path = if root == Path::new("/") {
@@ -55,15 +102,53 @@ pub fn load_argo_preferred_ips(root: &Path, config: &Config) -> Vec<String> {
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut seen = HashSet::new();
-    text.lines()
-        .map(|line| {
-            line.split_once('#')
-                .map_or(line, |(addresses, _)| addresses)
-        })
-        .flat_map(|line| line.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，')))
-        .filter_map(|token| token.parse::<Ipv4Addr>().ok())
-        .filter(|&ip| is_public_ipv4(ip) && seen.insert(ip))
-        .map(|ip| ip.to_string())
+    let mut entries = Vec::new();
+
+    for line in text.lines() {
+        let trimmed_line = line.trim_start();
+        if trimmed_line.is_empty() || trimmed_line.starts_with('#') {
+            continue;
+        }
+        let (before_hash, after_hash) = match trimmed_line.split_once('#') {
+            Some((addr, comment)) => (addr, Some(comment)),
+            None => (trimmed_line, None),
+        };
+        let tokens: Vec<&str> = before_hash
+            .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，'))
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let mut i = 0;
+        while i < tokens.len() {
+            if let Some(ip) = parse_public_ipv4_token(tokens[i])
+                && seen.insert(ip)
+            {
+                let mut country = None;
+                if let Some(next_tok) = tokens.get(i + 1)
+                    && let Some(cc) = parse_country_code_token(next_tok)
+                {
+                    country = Some(cc);
+                    i += 1;
+                } else if i + 1 == tokens.len()
+                    && let Some(comment) = after_hash
+                {
+                    country = parse_country_from_comment(comment);
+                }
+                entries.push(ArgoPreferredEntry {
+                    ip: ip.to_string(),
+                    country,
+                });
+            }
+            i += 1;
+        }
+    }
+    entries
+}
+
+pub fn load_argo_preferred_ips(root: &Path, config: &Config) -> Vec<String> {
+    load_argo_preferred_entries(root, config)
+        .into_iter()
+        .map(|entry| entry.ip)
         .collect()
 }
 
@@ -406,7 +491,7 @@ pub fn compile_argo_clients(
     config: &Config,
     secrets: &Secrets,
 ) -> Result<ClientBundle, CompileError> {
-    let preferred = load_argo_preferred_ips(root, config);
+    let preferred = load_argo_preferred_entries(root, config);
     let tunnel = config.argo.tunnel_domain.trim();
     let sub_domain = config.argo.sub_domain.trim();
 
@@ -415,20 +500,47 @@ pub fn compile_argo_clients(
     let mut uris = Vec::new();
     let mut all_names = Vec::new();
 
-    // Preferred-IP expanded nodes first, then fallback domain nodes.
+    // Preferred-IP expanded nodes first (CC IP), then actual tunnel domain fallback.
     let mut targets: Vec<(String, String)> = preferred
-        .iter()
-        .enumerate()
-        .map(|(i, ip)| (ip.clone(), format!("CF-{:02} {}", i + 1, ip)))
+        .into_iter()
+        .map(|entry| {
+            let prefix = match entry.country {
+                Some(cc) => format!("{cc} {}", entry.ip),
+                None => format!("CF {}", entry.ip),
+            };
+            (entry.ip, prefix)
+        })
         .collect();
-    targets.push((tunnel.to_owned(), "回退域名".to_owned()));
+    targets.push((tunnel.to_owned(), tunnel.to_owned()));
 
-    for (server_addr, suffix) in &targets {
+    let vless_count = config
+        .argo
+        .ws_inbounds
+        .iter()
+        .filter(|ws| ws.protocol == WsProtocol::Vless)
+        .count();
+    let vmess_count = config
+        .argo
+        .ws_inbounds
+        .iter()
+        .filter(|ws| ws.protocol == WsProtocol::Vmess)
+        .count();
+
+    for (server_addr, prefix) in &targets {
         for ws in &config.argo.ws_inbounds {
             let Some(sec) = secrets.argo_ws.get(&ws.id) else {
                 continue;
             };
-            let label = format!("{} [{suffix}]", ws.name);
+            let (base_proto, count) = match ws.protocol {
+                WsProtocol::Vless => ("vless-ws-tls", vless_count),
+                WsProtocol::Vmess => ("vmess-ws-tls", vmess_count),
+            };
+            let proto_tag = if count > 1 {
+                format!("{base_proto}-{}", ws.id)
+            } else {
+                base_proto.to_owned()
+            };
+            let label = format!("{prefix} [{proto_tag}]");
             all_names.push(label.clone());
             let (clash, sb, uri) = render_argo_ws_node(
                 ws.protocol,
@@ -941,6 +1053,54 @@ mod tests {
         cfg.argo.preferred_ips = Some(addresses.iter().map(|ip| ip.parse().unwrap()).collect());
         cfg.validate().unwrap();
         assert_eq!(load_argo_preferred_ips(dir.path(), &cfg), addresses);
+    }
+
+    #[test]
+    fn argo_preferred_ips_parse_country_codes_and_name_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = sample_config();
+        let sec = crate::test_secrets::fixture(&cfg);
+        std::fs::create_dir_all(dir.path().join("etc/vps-sub-meter")).unwrap();
+        std::fs::write(
+            dir.path().join("etc/vps-sub-meter/argo-ips.txt"),
+            "# comment\n104.16.0.1#HK\n104.16.0.2 US\n104.16.0.3:443#jp-cf\n104.16.0.4\n104.16.0.1#SG\n",
+        )
+        .unwrap();
+
+        let entries = load_argo_preferred_entries(dir.path(), &cfg);
+        assert_eq!(
+            entries,
+            vec![
+                ArgoPreferredEntry {
+                    ip: "104.16.0.1".into(),
+                    country: Some("HK".into())
+                },
+                ArgoPreferredEntry {
+                    ip: "104.16.0.2".into(),
+                    country: Some("US".into())
+                },
+                ArgoPreferredEntry {
+                    ip: "104.16.0.3".into(),
+                    country: Some("JP".into())
+                },
+                ArgoPreferredEntry {
+                    ip: "104.16.0.4".into(),
+                    country: None
+                },
+            ]
+        );
+
+        let argo = compile_argo_clients(dir.path(), &cfg, &sec).unwrap();
+        assert_eq!(
+            argo.direct_node_names,
+            vec![
+                "HK 104.16.0.1 [vless-ws-tls]",
+                "US 104.16.0.2 [vless-ws-tls]",
+                "JP 104.16.0.3 [vless-ws-tls]",
+                "CF 104.16.0.4 [vless-ws-tls]",
+                "argo.example.com [vless-ws-tls]",
+            ]
+        );
     }
 
     #[test]

@@ -34,6 +34,9 @@ pub fn status_json(
     };
     Ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "profile_name": cfg.profile_name,
+        "argo_profile_name": cfg.argo.profile_name,
+        "argo_preferred_ips_file": cfg.argo.preferred_ips_file,
         "address": cfg.primary_host(),
         "https_enabled": cfg.has_tls_domain(),
         "cert_mode": cert_mode,
@@ -90,6 +93,10 @@ pub enum ConfigCmd {
 
 #[derive(Args)]
 pub struct PrepareArgs {
+    #[arg(long)]
+    profile_name: Option<String>,
+    #[arg(long)]
+    argo_profile_name: Option<String>,
     #[arg(long)]
     domain: Option<String>,
     #[arg(long)]
@@ -201,6 +208,7 @@ pub struct SubArgs {
 
 #[derive(Clone, ValueEnum)]
 enum QrFormat {
+    Universal,
     Clash,
     SingBox,
     Shadowrocket,
@@ -236,6 +244,8 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
                 ),
                 Err(error) => return Err(error.to_string()),
             };
+            config.profile_name = args.profile_name.unwrap_or(config.profile_name);
+            config.argo.profile_name = args.argo_profile_name.unwrap_or(config.argo.profile_name);
             config.domain = args.domain.unwrap_or(config.domain);
             config.public_ip = args.public_ip.unwrap_or(config.public_ip);
             config.interface = args.interface.unwrap_or(config.interface);
@@ -353,7 +363,7 @@ pub fn read_candidate_config() -> Result<Config, String> {
     serde_json::from_reader(io::stdin().lock()).map_err(|e| format!("配置 JSON 无效: {e}"))
 }
 
-pub fn set_default_node_ports(root: &Path, config: &mut Config) -> Result<(), String> {
+fn set_default_node_ports(root: &Path, config: &mut Config) -> Result<(), String> {
     let mut defaults = Config::load_defaults(root).map_err(|e| e.to_string())?;
     for &node in NodeId::value_variants() {
         *node.port_mut(config) = *node.port_mut(&mut defaults);
@@ -361,7 +371,7 @@ pub fn set_default_node_ports(root: &Path, config: &mut Config) -> Result<(), St
     Ok(())
 }
 
-pub fn randomize_node_ports(cfg: &mut Config, probe_local_ports: bool) -> Result<(), String> {
+fn randomize_node_ports(cfg: &mut Config, probe_local_ports: bool) -> Result<(), String> {
     const FIRST: u16 = 20_000;
     const COUNT: u16 = 10_000;
 
@@ -439,33 +449,7 @@ pub fn randomize_node_ports(cfg: &mut Config, probe_local_ports: bool) -> Result
     Ok(())
 }
 
-pub fn subscription_links_data(
-    root: &Path,
-    token_name: Option<&str>,
-) -> Result<serde_json::Value, String> {
-    let config = Config::load(root).map_err(|e| e.to_string())?;
-    let secrets = Secrets::load_or_default(root).map_err(|e| e.to_string())?;
-    let generation = store::current_generation(root).ok().flatten();
-    let token = match token_name {
-        Some(name) => &secrets.tokens[token_index(&secrets.tokens, name)?].token,
-        None => secrets.primary_token().ok_or("尚未生成订阅凭据")?,
-    };
-    let direct_base = config.subscription_base_url(token);
-    let argo = config.argo.enabled.then(|| {
-        subscription_links(
-            &config.argo_subscription_base_url(token),
-            &config,
-            generation.as_ref(),
-            true,
-        )
-    });
-    Ok(json!({
-        "direct": subscription_links(&direct_base, &config, generation.as_ref(), false),
-        "argo": argo,
-    }))
-}
-
-pub fn token_list_entries(root: &Path) -> Result<serde_json::Value, String> {
+fn token_list_entries(root: &Path) -> Result<serde_json::Value, String> {
     let secrets = Secrets::load_or_default(root).map_err(|e| e.to_string())?;
     let entries: Vec<_> = secrets
         .tokens
@@ -481,7 +465,7 @@ pub fn token_list_entries(root: &Path) -> Result<serde_json::Value, String> {
     serde_json::to_value(entries).map_err(|e| e.to_string())
 }
 
-pub fn token_mutate(root: &Path, command: TokenCmd) -> Result<(), String> {
+fn token_mutate(root: &Path, command: TokenCmd) -> Result<(), String> {
     apply::update_tokens(root, |tokens| {
         match command {
             TokenCmd::Add { name } => {
@@ -557,6 +541,8 @@ pub fn sub(root: &Path, args: SubArgs) -> Result<(), String> {
             "提示: 直连订阅使用明文 HTTP。请通过可信渠道导入客户端配置，或在 ly 选择「6. 配置 / 切换域名 (HTTPS)」绑定域名。"
         );
     }
+    println!("订阅名称:     {profile_name}");
+    println!("通用订阅:     {base} (自动识别 Clash/sing-box/Shadowrocket/浏览器)");
     println!("看板:         {base}/index");
     let links = subscription_links(&base, &config, generation.as_ref(), args.argo);
     for format in ARTIFACT_FORMATS {
@@ -565,22 +551,30 @@ pub fn sub(root: &Path, args: SubArgs) -> Result<(), String> {
         }
     }
     if let Some(format) = args.qr_format.or(args.qr.then_some(QrFormat::Clash)) {
-        let id = match format {
-            QrFormat::Clash => "clash",
-            QrFormat::SingBox => "sing_box",
-            QrFormat::Shadowrocket => "shadowrocket",
-        };
-        let format = ARTIFACT_FORMATS
-            .iter()
-            .find(|format| format.id == id)
-            .unwrap();
-        let url = links[id]
-            .as_str()
-            .ok_or("当前未启用 sing-box 兼容节点，无 sing-box 订阅链接")?;
-        print!(
-            "{}",
-            qr::render_ansi(&format.qr_payload(url, profile_name, false))?
-        );
+        match format {
+            QrFormat::Universal => {
+                print!("{}", qr::render_ansi(&base)?);
+            }
+            QrFormat::Clash | QrFormat::SingBox | QrFormat::Shadowrocket => {
+                let id = match format {
+                    QrFormat::Clash => "clash",
+                    QrFormat::SingBox => "sing_box",
+                    QrFormat::Shadowrocket => "shadowrocket",
+                    QrFormat::Universal => unreachable!(),
+                };
+                let format = ARTIFACT_FORMATS
+                    .iter()
+                    .find(|format| format.id == id)
+                    .unwrap();
+                let url = links[id]
+                    .as_str()
+                    .ok_or("当前未启用 sing-box 兼容节点，无 sing-box 订阅链接")?;
+                print!(
+                    "{}",
+                    qr::render_ansi(&format.qr_payload(url, profile_name, false))?
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -592,6 +586,7 @@ fn subscription_links(
     argo: bool,
 ) -> serde_json::Value {
     let mut links = serde_json::Map::new();
+    links.insert("universal".into(), json!(base));
     links.insert("index".into(), json!(format!("{base}/index")));
     for format in ARTIFACT_FORMATS {
         let available = generation.map_or_else(

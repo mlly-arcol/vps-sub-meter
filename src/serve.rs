@@ -526,10 +526,14 @@ async fn accept_loop(listener: TcpListener, mode: LoopMode, per_peer: bool) {
                 }
                 LoopMode::Http { state } => {
                     let svc = service_fn(move |req: Request<Incoming>| {
+                        let ua = header_str(&req, hyper::header::USER_AGENT);
+                        let accept = header_str(&req, hyper::header::ACCEPT);
                         let resp = with_len(route_request(
                             req.method(),
                             req.uri().path(),
                             req.uri().query(),
+                            ua.as_deref(),
+                            accept.as_deref(),
                             &state,
                             peer,
                         ));
@@ -552,10 +556,14 @@ async fn accept_loop(listener: TcpListener, mode: LoopMode, per_peer: bool) {
                         return;
                     };
                     let svc = service_fn(move |req: Request<Incoming>| {
+                        let ua = header_str(&req, hyper::header::USER_AGENT);
+                        let accept = header_str(&req, hyper::header::ACCEPT);
                         let resp = with_len(route_request(
                             req.method(),
                             req.uri().path(),
                             req.uri().query(),
+                            ua.as_deref(),
+                            accept.as_deref(),
                             &state,
                             peer,
                         ));
@@ -672,10 +680,128 @@ fn handle_acme(req: &Request<Incoming>, root: &Path) -> Response<Full<Bytes>> {
     }
 }
 
+fn header_str(req: &Request<Incoming>, name: hyper::header::HeaderName) -> Option<String> {
+    req.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoFormat {
+    Html,
+    Clash,
+    SingBox,
+    Shadowrocket,
+}
+
+fn detect_auto_format(user_agent: Option<&str>, accept: Option<&str>) -> AutoFormat {
+    let ua = user_agent.unwrap_or("").to_ascii_lowercase();
+    let acc = accept.unwrap_or("").to_ascii_lowercase();
+
+    const CLASH_TOKENS: &[&str] = &[
+        "clash",
+        "mihomo",
+        "stash",
+        "flclash",
+        "metacubex",
+        "surfboard",
+        "sparkle",
+        "verge",
+    ];
+    if CLASH_TOKENS.iter().any(|tok| ua.contains(tok)) {
+        return AutoFormat::Clash;
+    }
+
+    const SINGBOX_TOKENS: &[&str] = &[
+        "sing-box", "singbox", "sfa", "sfi", "sfm", "sfw", "nekobox", "nekoray", "hiddify",
+        "karing",
+    ];
+    if SINGBOX_TOKENS.iter().any(|tok| ua.contains(tok)) {
+        return AutoFormat::SingBox;
+    }
+
+    const SHADOWROCKET_TOKENS: &[&str] = &[
+        "shadowrocket",
+        "quantumult",
+        "loon",
+        "v2ray",
+        "kitsunebi",
+        "streisand",
+        "foxray",
+        "v2box",
+        "potatso",
+        "surge",
+    ];
+    if SHADOWROCKET_TOKENS.iter().any(|tok| ua.contains(tok)) {
+        return AutoFormat::Shadowrocket;
+    }
+
+    const BROWSER_TOKENS: &[&str] = &["mozilla/", "chrome/", "safari/", "firefox/", "edg/"];
+    if acc.contains("text/html") || BROWSER_TOKENS.iter().any(|tok| ua.contains(tok)) {
+        return AutoFormat::Html;
+    }
+
+    AutoFormat::Shadowrocket
+}
+
+fn format_content_disposition(profile_title: &str, ext: &str) -> String {
+    let sanitized: String = profile_title
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | '"' | ';') || c.is_control() {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let sanitized = sanitized.trim();
+    let sanitized = if sanitized.is_empty() {
+        "vsm"
+    } else {
+        sanitized
+    };
+
+    let ascii_raw: String = sanitized
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ascii_trimmed = ascii_raw.trim_matches(|c: char| matches!(c, ' ' | '_' | '.' | '-'));
+    let ascii =
+        if ascii_trimmed.is_empty() || !ascii_trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+            "vsm"
+        } else {
+            ascii_trimmed
+        };
+
+    format!(
+        "inline; filename=\"{ascii}.{ext}\"; filename*=UTF-8''{}",
+        pct(&format!("{sanitized}.{ext}"))
+    )
+}
+
+fn with_vary(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
+    resp.headers_mut().insert(
+        hyper::header::VARY,
+        hyper::header::HeaderValue::from_static("User-Agent, Accept"),
+    );
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
 fn route_request(
     method: &Method,
     path: &str,
     query: Option<&str>,
+    user_agent: Option<&str>,
+    accept: Option<&str>,
     state: &AppState,
     peer: Option<IpAddr>,
 ) -> Response<Full<Bytes>> {
@@ -710,6 +836,7 @@ fn route_request(
     }
     let token = parts[1];
     let tail = parts[2..].join("/");
+    let tail = tail.trim_end_matches('/');
 
     let Some(config) = state
         .config_cache
@@ -752,7 +879,9 @@ fn route_request(
 
     serve_route(
         &state.root,
-        &tail,
+        tail,
+        user_agent,
+        accept,
         &config,
         &gen_meta,
         &base_url,
@@ -767,6 +896,8 @@ fn route_request(
 fn serve_route(
     root: &Path,
     tail: &str,
+    user_agent: Option<&str>,
+    accept: Option<&str>,
     config: &Config,
     gen_meta: &GenerationMeta,
     base_url: &str,
@@ -791,15 +922,18 @@ fn serve_route(
             };
             return plain_status(StatusCode::NOT_FOUND, message);
         }
+        let disposition = format
+            .attachment_ext
+            .map(|ext| format_content_disposition(profile_title, ext));
         return serve_artifact(
             root,
             &gen_meta.id,
             is_argo,
             format.filename,
             format.mime,
-            format.attachment,
-            format.attachment.map(|_| title_b64.as_str()),
-            format.attachment.map(|_| index_url.as_str()),
+            disposition.as_deref(),
+            format.attachment_ext.map(|_| title_b64.as_str()),
+            format.attachment_ext.map(|_| index_url.as_str()),
             userinfo,
         );
     }
@@ -816,33 +950,71 @@ fn serve_route(
     let has_singbox = ARTIFACT_FORMATS
         .iter()
         .any(|format| format.id == "sing_box" && published(format));
+    let render_index_resp = || {
+        let uri_txt = store::read_generation_file(root, &gen_meta.id, is_argo, "uri.txt")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let html = build_index_html(
+            config,
+            gen_meta,
+            &uri_txt,
+            base_url,
+            profile_title,
+            snap,
+            has_singbox,
+            is_argo,
+        );
+        build_sub_resp(
+            StatusCode::OK,
+            "text/html; charset=utf-8",
+            html.as_bytes(),
+            None,
+            None,
+            None,
+            None,
+            is_argo,
+        )
+    };
     match tail {
-        "" | "index" => {
-            let uri_txt = store::read_generation_file(root, &gen_meta.id, is_argo, "uri.txt")
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            let html = build_index_html(
-                config,
-                gen_meta,
-                &uri_txt,
-                base_url,
-                profile_title,
-                snap,
-                has_singbox,
-                is_argo,
-            );
-            build_sub_resp(
-                StatusCode::OK,
-                "text/html; charset=utf-8",
-                html.as_bytes(),
-                None,
-                None,
-                None,
-                None,
-                is_argo,
-            )
-        }
+        "" => match detect_auto_format(user_agent, accept) {
+            AutoFormat::Html => with_vary(render_index_resp()),
+            auto_fmt => {
+                let target_id = match auto_fmt {
+                    AutoFormat::Clash => "clash",
+                    AutoFormat::SingBox => "sing_box",
+                    AutoFormat::Shadowrocket => "shadowrocket",
+                    AutoFormat::Html => unreachable!(),
+                };
+                let format = ARTIFACT_FORMATS
+                    .iter()
+                    .find(|format| format.id == target_id)
+                    .expect("known auto-dispatch format");
+                if !published(format) {
+                    let message: &[u8] = if format.id == "sing_box" {
+                        b"No compatible sing-box nodes\n"
+                    } else {
+                        b"Not Found\n"
+                    };
+                    return with_vary(plain_status(StatusCode::NOT_FOUND, message));
+                }
+                let disposition = format
+                    .attachment_ext
+                    .map(|ext| format_content_disposition(profile_title, ext));
+                with_vary(serve_artifact(
+                    root,
+                    &gen_meta.id,
+                    is_argo,
+                    format.filename,
+                    format.mime,
+                    disposition.as_deref(),
+                    format.attachment_ext.map(|_| title_b64.as_str()),
+                    format.attachment_ext.map(|_| index_url.as_str()),
+                    userinfo,
+                ))
+            }
+        },
+        "index" => render_index_resp(),
         _ => plain_status(StatusCode::NOT_FOUND, b"Not Found\n"),
     }
 }
@@ -914,10 +1086,7 @@ fn build_sub_resp(
             .header("Cloudflare-CDN-Cache-Control", "no-store");
     }
     if let Some(name) = filename {
-        b = b.header(
-            "Content-Disposition",
-            format!("inline; filename=\"{name}\""),
-        );
+        b = b.header("Content-Disposition", name);
     }
     if let Some(title) = profile_title {
         b = b.header("Profile-Title", title);
@@ -1060,6 +1229,13 @@ fn build_index_html(
             ));
     };
 
+    push_card(
+        "通用智能订阅 (推荐)",
+        "一个链接自动识别 Clash / sing-box / Shadowrocket；浏览器打开显示本看板。",
+        base_url,
+        base_url,
+        None,
+    );
     push_card(
         "Clash Party / Mihomo 订阅",
         if is_argo {
@@ -1222,10 +1398,12 @@ mod tests {
         assert!(store::constant_time_hash_match(&auth.token_sha256, token));
         assert!(!store::constant_time_hash_match(&auth.token_sha256, "bad"));
 
-        // Valid GET & HEAD
+        // Valid GET & HEAD (explicit artifact route uses dynamic Content-Disposition)
         let ok = route_request(
             &Method::GET,
             &format!("/sub/{token}/clash.yaml"),
+            None,
+            None,
             None,
             &direct_state,
             None,
@@ -1236,11 +1414,84 @@ mod tests {
             ok.headers().get("X-Robots-Tag").unwrap(),
             "noindex, nofollow"
         );
+        let disp = ok
+            .headers()
+            .get("Content-Disposition")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(disp.contains("VPS 5Proto-PQC.yaml"));
+        assert!(!disp.contains("vsm-clash.yaml"));
         assert!(ok.body().size_hint().exact().unwrap() > 100);
+
+        // Universal route /sub/<token> dispatches by User-Agent / Accept
+        let universal_browser = route_request(
+            &Method::GET,
+            &format!("/sub/{token}"),
+            None,
+            Some("Mozilla/5.0 (Windows NT 10.0; Win64; x64)"),
+            Some("text/html,application/xhtml+xml"),
+            &direct_state,
+            None,
+        );
+        assert_eq!(universal_browser.status(), StatusCode::OK);
+        assert_eq!(
+            universal_browser.headers()["Content-Type"],
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(universal_browser.headers()["Vary"], "User-Agent, Accept");
+
+        let universal_clash = route_request(
+            &Method::GET,
+            &format!("/sub/{token}"),
+            None,
+            Some("clash-verge/v2.0.0"),
+            None,
+            &direct_state,
+            None,
+        );
+        assert_eq!(universal_clash.status(), StatusCode::OK);
+        assert_eq!(
+            universal_clash.headers()["Content-Type"],
+            "text/yaml; charset=utf-8"
+        );
+        assert_eq!(universal_clash.headers()["Vary"], "User-Agent, Accept");
+
+        let universal_sb = route_request(
+            &Method::GET,
+            &format!("/sub/{token}/"),
+            None,
+            Some("SFA/1.14.0 (sing-box 1.14.2)"),
+            None,
+            &direct_state,
+            None,
+        );
+        assert_eq!(universal_sb.status(), StatusCode::OK);
+        assert_eq!(
+            universal_sb.headers()["Content-Type"],
+            "application/json; charset=utf-8"
+        );
+
+        let universal_sr = route_request(
+            &Method::GET,
+            &format!("/sub/{token}"),
+            None,
+            Some("Shadowrocket/2100 CFNetwork/1408 Darwin/22.5.0"),
+            None,
+            &direct_state,
+            None,
+        );
+        assert_eq!(universal_sr.status(), StatusCode::OK);
+        assert_eq!(
+            universal_sr.headers()["Content-Type"],
+            "text/plain; charset=utf-8"
+        );
 
         let fixture = route_request(
             &Method::GET,
             &format!("/sub/{token}/fixture.txt"),
+            None,
+            None,
             None,
             &direct_state,
             None,
@@ -1256,6 +1507,8 @@ mod tests {
             &Method::HEAD,
             &format!("/sub/{token}/sing-box.json"),
             None,
+            None,
+            None,
             &direct_state,
             None,
         );
@@ -1266,6 +1519,8 @@ mod tests {
             &Method::GET,
             &format!("/sub/{token}/index"),
             None,
+            None,
+            None,
             &direct_state,
             None,
         );
@@ -1274,15 +1529,19 @@ mod tests {
             &Method::GET,
             &format!("/sub/{token}/qr/clash.svg"),
             None,
+            None,
+            None,
             &direct_state,
             None,
         );
         assert_eq!(qr_svg.status(), StatusCode::OK);
 
-        // Precompiled Argo serving
+        // Precompiled Argo serving (universal Clash UA)
         let argo_ok = route_request(
             &Method::GET,
-            &format!("/sub/{token}/clash.yaml"),
+            &format!("/sub/{token}"),
+            None,
+            Some("MihomoParty/1.5.0"),
             None,
             &argo_state,
             None,
@@ -1292,11 +1551,22 @@ mod tests {
             argo_ok.headers().get("CDN-Cache-Control").unwrap(),
             "no-store"
         );
+        assert!(
+            argo_ok
+                .headers()
+                .get("Content-Disposition")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("Argo TCP.yaml")
+        );
 
         // Legacy alias removed
         let legacy = route_request(
             &Method::GET,
             &format!("/sub/{token}/sing-box-full.json"),
+            None,
+            None,
             None,
             &direct_state,
             None,
@@ -1308,6 +1578,8 @@ mod tests {
             &Method::GET,
             &format!("/sub/{token}/clash.yaml"),
             Some("format=clash"),
+            None,
+            None,
             &direct_state,
             None,
         );
@@ -1318,6 +1590,8 @@ mod tests {
             &Method::GET,
             "/sub/wrong/clash.yaml",
             None,
+            None,
+            None,
             &direct_state,
             None,
         );
@@ -1327,6 +1601,8 @@ mod tests {
         let post = route_request(
             &Method::POST,
             &format!("/sub/{token}/clash.yaml"),
+            None,
+            None,
             None,
             &direct_state,
             None,
@@ -1348,12 +1624,22 @@ mod tests {
                     &Method::GET,
                     &format!("/sub/{token}/clash.yaml"),
                     None,
+                    None,
+                    None,
                     state,
                     None,
                 );
                 assert_eq!(response.status(), expected);
             }
         }
+    }
+
+    #[test]
+    fn content_disposition_supports_utf8_and_sanitizes_control_chars() {
+        let disp = format_content_disposition("香港/高速\";\n机场", "yaml");
+        assert!(disp.starts_with("inline; filename=\"vsm.yaml\"; filename*=UTF-8''"));
+        assert!(disp.contains(".yaml"));
+        assert!(!disp.contains('\n'));
     }
 
     #[test]
@@ -1462,7 +1748,8 @@ mod tests {
         assert!(html.contains("等共 10 个节点"));
         assert!(html.contains(r#"class="nodes-details""#));
         assert!(html.contains(r#"<details class="uri-details">"#));
-        // One-click import deep links are rendered for Clash, sing-box, and Shadowrocket.
+        // One-click import deep links and universal card are rendered.
+        assert!(html.contains("通用智能订阅 (推荐)"));
         assert!(html.contains("clash://install-config?url="));
         assert!(html.contains("sing-box://import-remote-profile?url="));
         assert!(html.contains("href=\"sub://"));

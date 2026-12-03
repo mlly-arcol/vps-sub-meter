@@ -198,10 +198,22 @@ fn subscriptions_and_tokens_use_published_auth() {
 
     let original = sandbox.json(&["sub", "--json"]);
     assert!(
+        original["direct"]["universal"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://sub.example.com/sub/")
+    );
+    assert!(
         original["direct"]["clash"]
             .as_str()
             .unwrap()
             .starts_with("https://sub.example.com/sub/")
+    );
+    assert!(
+        original["argo"]["universal"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://argo.example.com/sub/")
     );
     assert!(
         original["argo"]["clash"]
@@ -211,11 +223,23 @@ fn subscriptions_and_tokens_use_published_auth() {
     );
     for args in [
         &["sub", "--qr"][..],
+        &["sub", "--qr-format", "universal"],
         &["sub", "--qr-format", "sing-box"],
         &["sub", "--qr-format", "shadowrocket"],
     ] {
         assert!(sandbox.ok(args, None).contains("\u{1b}["));
     }
+    let renamed = sandbox.prepare(&[
+        "--ports",
+        "keep",
+        "--profile-name",
+        "香港节点",
+        "--argo-profile-name",
+        "香港 Argo",
+    ])["config"]
+        .clone();
+    assert_eq!(renamed["profile_name"], "香港节点");
+    assert_eq!(renamed["argo"]["profile_name"], "香港 Argo");
     let argo_link = original["argo"]["shadowrocket"].as_str().unwrap();
     let direct_link = original["direct"]["shadowrocket"].as_str().unwrap();
     let output = sandbox.ok(&["sub", "--argo", "--qr-format", "shadowrocket"], None);
@@ -409,7 +433,7 @@ fn bash_menu_cancels_before_writes_and_reuses_previewed_ports() {
     assert!(output.status.success());
     assert_eq!(sandbox.json(&["config", "show"]), config);
 
-    let cancelled = run_menu("99\n13\n11\n8\n3\n36041\n0\n0\n");
+    let cancelled = run_menu("99\n13\n11\n8\n3\n36041\n0\n0\n0\n");
     assert!(cancelled.status.success());
     let prompts = String::from_utf8_lossy(&cancelled.stderr);
     assert!(prompts.contains("请输入 0–14 之间的编号"));
@@ -418,10 +442,12 @@ fn bash_menu_cancels_before_writes_and_reuses_previewed_ports() {
     assert!(screen.contains("端口预览"));
     assert!(!screen.contains('\u{1b}'));
     assert_eq!(sandbox.json(&["config", "show"]), config);
-    let changed = run_menu("11\n3\n36041\n1\n0\n");
+    // Test level-3 completion returning to level-2 submenu: change port 3 -> 36041, then immediately change port 4 -> 36042, then 0 -> 0
+    let changed = run_menu("11\n3\n36041\n1\n4\n36042\n1\n0\n0\n");
     assert!(changed.status.success());
     let mut expected = config;
     expected["nodes"]["anytls_tcp"]["port"] = json!(36041);
+    expected["nodes"]["hysteria2_hop"]["port"] = json!(36042);
     assert_eq!(sandbox.json(&["config", "show"]), expected);
 }
 
@@ -435,6 +461,10 @@ fn bash_menu_configures_argo_preferred_ips_and_keeps_file_mode_available() {
     let script = sandbox.write(
         "usr/local/lib/vps-sub-meter/ly.sh",
         include_str!("../scripts/ly.sh"),
+    );
+    sandbox.write(
+        "usr/local/lib/vps-sub-meter/argo.sh",
+        include_str!("../scripts/argo.sh"),
     );
     let executable = sandbox.root().join("usr/local/bin/vps-sub-meter");
     fs::create_dir_all(executable.parent().unwrap()).unwrap();
@@ -470,52 +500,73 @@ fn bash_menu_configures_argo_preferred_ips_and_keeps_file_mode_available() {
         assert!(output.status.success());
         String::from_utf8(output.stderr).unwrap()
     };
-    let assert_servers = |expected: &[&str]| {
+    let assert_servers_and_names = |expected_servers: &[&str], expected_names: &[&str]| {
         let meta = current_generation(sandbox.root()).unwrap().unwrap();
         let clash = read_generation_file(sandbox.root(), &meta.id, true, "clash.yaml")
             .unwrap()
             .unwrap();
         let clash: serde_yaml::Value = serde_yaml::from_str(&clash).unwrap();
-        let servers: Vec<_> = clash["proxies"]
-            .as_sequence()
-            .unwrap()
+        let proxies = clash["proxies"].as_sequence().unwrap();
+        let servers: Vec<_> = proxies
             .iter()
             .map(|proxy| proxy["server"].as_str().unwrap())
             .collect();
-        assert_eq!(servers, expected);
+        let names: Vec<_> = proxies
+            .iter()
+            .map(|proxy| proxy["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(servers, expected_servers);
+        assert_eq!(names, expected_names);
     };
 
-    let setup = "7\n1\ntest-token\ntunnel.example.com\nargo.example.com\n104.17.0.1，104.16.0.1\n";
-    run_menu(&format!("{setup}0\n0\n"));
+    // Cancelling at confirmation rolls back preferred_ips_file and leaves config untouched
+    let setup =
+        "7\n1\ntest-token\ntunnel.example.com\nargo.example.com\n104.17.0.1#HK，104.16.0.1#US\n";
+    run_menu(&format!("{setup}0\n0\n0\n"));
     assert_eq!(sandbox.json(&["config", "show"]), config);
     assert!(!sandbox.root().join(CURRENT_REL).exists());
+    assert_eq!(sandbox.file(ip_file), file_content.as_bytes());
 
-    run_menu(&format!("{setup}1\n0\n"));
+    // Confirming writes preferred IPs into preferred_ips_file (not config.argo.preferred_ips)
+    run_menu(&format!("{setup}1\n0\n0\n"));
     let configured = sandbox.json(&["config", "show"]);
-    assert_eq!(
-        configured["argo"]["preferred_ips"],
-        json!(["104.17.0.1", "104.16.0.1"])
+    assert!(configured["argo"]["preferred_ips"].is_null());
+    let written_ips = String::from_utf8(sandbox.file(ip_file)).unwrap();
+    assert!(written_ips.contains("104.17.0.1#HK"));
+    assert!(written_ips.contains("104.16.0.1#US"));
+    assert_servers_and_names(
+        &["104.17.0.1", "104.16.0.1", "tunnel.example.com"],
+        &[
+            "HK 104.17.0.1 [vless-ws-tls]",
+            "US 104.16.0.1 [vless-ws-tls]",
+            "tunnel.example.com [vless-ws-tls]",
+        ],
     );
-    assert_servers(&["104.17.0.1", "104.16.0.1", "tunnel.example.com"]);
 
     let generation = sandbox.file(CURRENT_REL);
-    run_menu("7\n5\n\n0\n");
-    let invalid = run_menu("7\n5\n127.0.0.1\n1\n0\n");
+    // Invalid IP is rejected before touching file or generation; returns to submenu
+    let invalid = run_menu("7\n5\n\n5\n127.0.0.1\n0\n0\n");
     assert!(invalid.contains("Argo 优选 IP 必须是公网 IPv4 地址"));
     assert_eq!(sandbox.json(&["config", "show"]), configured);
     assert_eq!(sandbox.file(CURRENT_REL), generation);
 
-    run_menu("7\n5\n清空\n1\n0\n");
-    assert_eq!(
-        sandbox.json(&["config", "show"])["argo"]["preferred_ips"],
-        json!([])
-    );
-    assert_servers(&["tunnel.example.com"]);
-
-    run_menu("7\n5\n文件\n1\n0\n");
+    // 清空 clears preferred_ips_file -> fallback domain only
+    run_menu("7\n5\n清空\n1\n0\n0\n");
     assert!(sandbox.json(&["config", "show"])["argo"]["preferred_ips"].is_null());
-    assert_servers(&["104.18.0.1", "tunnel.example.com"]);
-    assert_eq!(sandbox.file(ip_file), file_content.as_bytes());
+    assert_servers_and_names(
+        &["tunnel.example.com"],
+        &["tunnel.example.com [vless-ws-tls]"],
+    );
+
+    // Updating IPs inside submenu returns to submenu so option 5 can be invoked again cleanly
+    run_menu("7\n5\n104.18.0.1#JP\n1\n0\n0\n");
+    assert_servers_and_names(
+        &["104.18.0.1", "tunnel.example.com"],
+        &[
+            "JP 104.18.0.1 [vless-ws-tls]",
+            "tunnel.example.com [vless-ws-tls]",
+        ],
+    );
 }
 
 #[cfg(unix)]
@@ -561,18 +612,18 @@ fn bash_menu_updates_traffic_schedule_without_losing_usage() {
         output
     };
 
-    let calibration = run_menu("10\n2\n0.0\n2.5\n1\n0\n");
+    let calibration = run_menu("10\n2\n0.0\n2.5\n1\n0\n0\n");
     assert!(String::from_utf8_lossy(&calibration.stdout).contains("已校准"));
     sandbox.write("sys/class/net/eth0/statistics/rx_bytes", "1300");
     let before = sandbox.json(&["status", "--json"]);
     let original_state = sandbox.file(TRAFFIC_REL);
-    run_menu("10\n1\n0.0\n23\n09:45\nUTC\nAsia/Tokyo\n0\n0\n");
-    let invalid = run_menu("10\n1\n0.0\n23\n09:45\nInvalid/Zone\nAsia/Tokyo\n1\n0\n");
+    run_menu("10\n1\n0.0\n23\n09:45\nUTC\nAsia/Tokyo\n0\n0\n0\n");
+    let invalid = run_menu("10\n1\n0.0\n23\n09:45\nInvalid/Zone\nAsia/Tokyo\n1\n0\n0\n");
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("不是有效 IANA 时区"));
     assert_eq!(sandbox.file(TRAFFIC_REL), original_state);
     assert_eq!(sandbox.json(&["config", "show"]), config);
 
-    let changed = run_menu("10\n1\n0.0\n23\n09:45\nUTC\nAsia/Tokyo\n1\n0\n");
+    let changed = run_menu("10\n1\n0.0\n23\n09:45\nUTC\nAsia/Tokyo\n1\n0\n0\n");
     assert!(String::from_utf8_lossy(&changed.stdout).contains("流量设置已生效"));
     let after = sandbox.json(&["status", "--json"]);
     assert_eq!(after["traffic"]["upload_bytes"], 300);
@@ -590,7 +641,7 @@ fn bash_menu_updates_traffic_schedule_without_losing_usage() {
     assert_eq!(sandbox.json(&["config", "show"])["nodes"], config["nodes"]);
     assert!(!sandbox.root().join(CURRENT_REL).exists());
 
-    let checkpoint = run_menu("10\n3\n1\n0\n");
+    let checkpoint = run_menu("10\n3\n1\n0\n0\n");
     assert!(String::from_utf8_lossy(&checkpoint.stdout).contains("已保存流量账本"));
     assert_eq!(
         sandbox.json(&["status", "--json"])["traffic"],
@@ -651,13 +702,13 @@ fn bash_menu_domain_config_switches_ip_http_to_https() {
     };
 
     // Pure IP must be rejected when binding domain for HTTPS
-    let rejected = run_menu("6\n1\n203.0.113.20\n0\n");
+    let rejected = run_menu("6\n1\n203.0.113.20\n0\n0\n");
     assert!(rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("不能为纯 IP"));
     assert_eq!(sandbox.json(&["config", "show"])["domain"], "");
 
     // Valid domain switches subscription from HTTP fallback to HTTPS while preserving ports
-    let switched = run_menu("6\n1\nsub.example.com\n\n1\n0\n");
+    let switched = run_menu("6\n1\nsub.example.com\n\n1\n0\n0\n");
     assert!(
         switched.status.success(),
         "{}",

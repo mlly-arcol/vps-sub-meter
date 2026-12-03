@@ -1,6 +1,6 @@
 //! Sanitized deployment plan derivation from `Config` and local host state.
 //! Separates template/config reading (`source_root`) from target runtime paths
-//! (`target_root`) and exposes one structured contract for CLI, Bash menu, and web panel.
+//! (`target_root`) and exposes one structured contract for CLI and Bash menu.
 
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket};

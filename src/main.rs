@@ -1,7 +1,6 @@
 //! `vps-sub-meter` (`vsm`) CLI entrypoint.
 
 mod admin;
-mod panel;
 
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
@@ -26,11 +25,6 @@ struct Cli {
 enum Commands {
     /// 启动 HTTPS / ACME / Argo 订阅守护进程
     Serve,
-    /// 按需启动仅供 SSH 转发访问的网页管理面板
-    Panel {
-        #[arg(long, default_value_t = 8787, value_parser = clap::value_parser!(u16).range(1..))]
-        port: u16,
-    },
     /// 校验配置与模板、生成新订阅批次并平滑重启变动的服务
     Apply,
     /// 查看当前运行状态、节点摘要与实时流量
@@ -102,12 +96,15 @@ enum TrafficCmd {
 }
 
 fn main() -> ExitCode {
+    let cli = Cli::parse();
+    // 守护进程保持 SIGPIPE 忽略，避免客户端断开导致进程退出；短生命周期 CLI 命令恢复默认行为以兼容管道退出
     #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    if !matches!(cli.command, Commands::Serve) {
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
     }
 
-    let cli = Cli::parse();
     match run(&cli.root, cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
@@ -127,7 +124,6 @@ fn run(root: &Path, command: Commands) -> Result<(), String> {
             rt.block_on(serve::run_server(root.to_path_buf()))
                 .map_err(|e| e.to_string())
         }
-        Commands::Panel { port } => panel::run(root, port),
         Commands::Apply => {
             let rep = apply::apply_all(root).map_err(|e| e.to_string())?;
             println!(
@@ -203,8 +199,9 @@ fn run(root: &Path, command: Commands) -> Result<(), String> {
                 )
             };
             println!(
-                "vps-sub-meter v{}\n域名/地址: {}\n订阅协议: {}\n网卡: {}\n上传: {}\n下载: {}\n总计: {} / {}\n下次重置: {} ({})",
+                "vps-sub-meter v{}\n订阅名称: {}\n域名/地址: {}\n订阅协议: {}\n网卡: {}\n上传: {}\n下载: {}\n总计: {} / {}\n下次重置: {} ({})",
                 env!("CARGO_PKG_VERSION"),
+                cfg.profile_name,
                 if cfg.is_ip_mode() {
                     &cfg.public_ip
                 } else {

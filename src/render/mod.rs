@@ -35,9 +35,8 @@ pub struct ArtifactFormat {
     pub label: &'static str,
     pub filename: &'static str,
     pub mime: &'static str,
-    pub attachment: Option<&'static str>,
+    pub attachment_ext: Option<&'static str>,
     pub qr_route: &'static str,
-    pub panel_qr: bool,
     content: fn(&ClientBundle) -> Option<&str>,
 }
 
@@ -47,9 +46,8 @@ pub static ARTIFACT_FORMATS: &[ArtifactFormat] = &[
         label: "Clash/Mihomo",
         filename: "clash.yaml",
         mime: "text/yaml; charset=utf-8",
-        attachment: Some("vsm-clash.yaml"),
+        attachment_ext: Some("yaml"),
         qr_route: "qr/clash.svg",
-        panel_qr: true,
         content: |bundle| Some(&bundle.clash_yaml),
     },
     ArtifactFormat {
@@ -57,9 +55,8 @@ pub static ARTIFACT_FORMATS: &[ArtifactFormat] = &[
         label: "sing-box",
         filename: "sing-box.json",
         mime: "application/json; charset=utf-8",
-        attachment: Some("sing-box.json"),
+        attachment_ext: Some("json"),
         qr_route: "qr/sing-box.svg",
-        panel_qr: true,
         content: |bundle| bundle.sing_box_json.as_deref(),
     },
     ArtifactFormat {
@@ -67,9 +64,8 @@ pub static ARTIFACT_FORMATS: &[ArtifactFormat] = &[
         label: "Shadowrocket",
         filename: "shadowrocket.txt",
         mime: "text/plain; charset=utf-8",
-        attachment: Some("shadowrocket.txt"),
+        attachment_ext: Some("txt"),
         qr_route: "qr/shadowrocket.svg",
-        panel_qr: true,
         content: |bundle| Some(&bundle.shadowrocket_txt),
     },
     ArtifactFormat {
@@ -77,9 +73,8 @@ pub static ARTIFACT_FORMATS: &[ArtifactFormat] = &[
         label: "URI",
         filename: "uri.txt",
         mime: "text/plain; charset=utf-8",
-        attachment: None,
+        attachment_ext: None,
         qr_route: "qr/uri.svg",
-        panel_qr: false,
         content: |bundle| Some(&bundle.uri_txt),
     },
     #[cfg(test)]
@@ -88,9 +83,8 @@ pub static ARTIFACT_FORMATS: &[ArtifactFormat] = &[
         label: "Fixture",
         filename: "fixture.txt",
         mime: "text/plain; charset=utf-8",
-        attachment: None,
+        attachment_ext: None,
         qr_route: "qr/fixture.svg",
-        panel_qr: false,
         content: |_| Some("fixture content"),
     },
 ];

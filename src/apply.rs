@@ -433,7 +433,7 @@ pub fn deployment_fingerprint(root: &Path, config: &Config) -> String {
         server: &'a crate::config::ServerConfig,
         nodes: &'a crate::config::NodesConfig,
         argo: &'a crate::config::ArgoConfig,
-        argo_preferred_ips: Option<Vec<String>>,
+        argo_preferred_ips: Option<Vec<render::client::ArgoPreferredEntry>>,
         mihomo_template_sha256: Option<String>,
         singbox_template_sha256: Option<String>,
         ip_mode_cert_sha256: Option<String>,
@@ -463,7 +463,7 @@ pub fn deployment_fingerprint(root: &Path, config: &Config) -> String {
         argo_preferred_ips: config
             .argo
             .enabled
-            .then(|| render::client::load_argo_preferred_ips(root, config)),
+            .then(|| render::client::load_argo_preferred_entries(root, config)),
         mihomo_template_sha256: file_sha256_opt(
             &root.join("etc/vps-sub-meter/templates/mihomo.yaml"),
         ),
@@ -1953,11 +1953,14 @@ mod tests {
         ip_changed.argo.preferred_ips = Some(vec!["104.16.0.1".parse().unwrap()]);
         assert!(has_pending_changes(dir.path(), &ip_changed, Some(&meta)));
 
-        // Editing the referenced argo-ips.txt file also flags pending changes.
+        // Editing the referenced argo-ips.txt file (including country code tags) also flags pending changes.
         let ips_file = dir.path().join("etc/vps-sub-meter/argo-ips.txt");
         fs::create_dir_all(ips_file.parent().unwrap()).unwrap();
         fs::write(&ips_file, "104.16.0.1\n").unwrap();
         assert!(has_pending_changes(dir.path(), &cfg, Some(&meta)));
+        let fp_bare = deployment_fingerprint(dir.path(), &cfg);
+        fs::write(&ips_file, "104.16.0.1#HK\n").unwrap();
+        assert_ne!(deployment_fingerprint(dir.path(), &cfg), fp_bare);
         fs::remove_file(&ips_file).unwrap();
         assert!(!has_pending_changes(dir.path(), &cfg, Some(&meta)));
 
