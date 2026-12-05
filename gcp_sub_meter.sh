@@ -3,8 +3,11 @@ set -euo pipefail
 
 # ==============================================================================
 # VPS 流量统计与订阅管理 自动配置脚本
-# 用法:
-#   bash <(curl -fsSL https://raw.githubusercontent.com/xiaolingxiaoying/vps-sub-meter/main/auto_setup.sh)
+# 用法（先下载核对，再以 root 运行；固定 tag 避免执行浮动分支内容）:
+#   VSM_REF=legacy-2026.12.05
+#   curl -fsSL -o /tmp/gcp_sub_meter.sh https://raw.githubusercontent.com/xiaolingxiaoying/vps-sub-meter/${VSM_REF}/gcp_sub_meter.sh
+#   less /tmp/gcp_sub_meter.sh
+#   sudo bash /tmp/gcp_sub_meter.sh
 #
 # 功能:
 #   - 通过 vnstat + sysfs 实时监控 VPS 出口流量
@@ -615,6 +618,13 @@ if ! check_port_available "$BACKEND_PORT"; then
     fi
 fi
 
+# 旧版单元把令牌明文写入 Environment（普通用户可经 D-Bus 读取），检测到即轮换
+if [ -n "${TOKEN:-}" ] && [ -f /etc/systemd/system/sub-server.service ] && \
+   grep -q '^Environment=SUB_TOKEN_PATH=' /etc/systemd/system/sub-server.service; then
+    echo "=> 检测到旧版 systemd 单元曾明文暴露订阅令牌，本次将轮换令牌（旧订阅链接失效）"
+    TOKEN=""
+fi
+
 # 生成随机 Token (如果未从配置文件加载)
 if [ -z "${TOKEN:-}" ]; then
     TOKEN="$(openssl rand -hex 24 2>/dev/null || tr -dc 'a-f0-9' < /dev/urandom | head -c 48)"
@@ -696,8 +706,15 @@ systemctl restart vnstat
 echo "[4/8] 创建隔离的服务用户和目录..."
 id subsrv &>/dev/null || useradd -r -s /usr/sbin/nologin subsrv
 mkdir -p /var/lib/subsrv
-chown subsrv:subsrv /var/lib/subsrv
+chown root:subsrv /var/lib/subsrv
 chmod 750 /var/lib/subsrv
+
+# 目录归 root 所有，subsrv 无法在目录内新建符号链接；同时清理历史遗留链接
+for f in client.yaml client.json client.txt tx_state.json; do
+    if [ -L "/var/lib/subsrv/$f" ]; then
+        rm -f "/var/lib/subsrv/$f"
+    fi
+done
 
 # 初始化订阅配置副本 — Clash Meta (YAML)
 if [ -f /etc/s-box/clash_meta_client.yaml ]; then
@@ -706,7 +723,7 @@ else
     echo "# 暂无订阅内容，等待 yonggekkk 脚本生成" > /var/lib/subsrv/client.yaml
     echo "=> 警告: /etc/s-box/clash_meta_client.yaml 不存在，已创建默认空配置"
 fi
-chown subsrv:subsrv /var/lib/subsrv/client.yaml
+chown root:subsrv /var/lib/subsrv/client.yaml
 chmod 640 /var/lib/subsrv/client.yaml
 
 # 初始化订阅配置副本 — sing-box (JSON)
@@ -716,7 +733,7 @@ else
     echo '{"log":{"level":"warn"},"dns":{},"inbounds":[],"outbounds":[]}' > /var/lib/subsrv/client.json
     echo "=> 警告: /etc/s-box/sing_box_client.json 不存在，已创建默认空配置"
 fi
-chown subsrv:subsrv /var/lib/subsrv/client.json
+chown root:subsrv /var/lib/subsrv/client.json
 chmod 640 /var/lib/subsrv/client.json
 
 # 初始化订阅配置副本 — Shadowrocket (TXT)
@@ -729,7 +746,7 @@ else
     echo "# 暂无订阅内容，等待 yonggekkk 脚本生成" > /var/lib/subsrv/client.txt
     echo "=> 警告: /etc/s-box/jhdy.txt 和 jh_sub.txt 均不存在，已创建默认空配置"
 fi
-chown subsrv:subsrv /var/lib/subsrv/client.txt
+chown root:subsrv /var/lib/subsrv/client.txt
 chmod 640 /var/lib/subsrv/client.txt
 
 # 初始化流量状态文件
@@ -746,9 +763,9 @@ set -euo pipefail
 SRC_YAML="/etc/s-box/clash_meta_client.yaml"
 DST_YAML="/var/lib/subsrv/client.yaml"
 if [ -f "$SRC_YAML" ]; then
-    TMP_YAML="/var/lib/subsrv/client.yaml.tmp"
+    TMP_YAML="$(mktemp /var/lib/subsrv/.client.yaml.XXXXXX)"
     cp -f "$SRC_YAML" "$TMP_YAML"
-    chown subsrv:subsrv "$TMP_YAML"
+    chown root:subsrv "$TMP_YAML"
     chmod 640 "$TMP_YAML"
     mv -f "$TMP_YAML" "$DST_YAML"
 fi
@@ -757,9 +774,9 @@ fi
 SRC_JSON="/etc/s-box/sing_box_client.json"
 DST_JSON="/var/lib/subsrv/client.json"
 if [ -f "$SRC_JSON" ]; then
-    TMP_JSON="/var/lib/subsrv/client.json.tmp"
+    TMP_JSON="$(mktemp /var/lib/subsrv/.client.json.XXXXXX)"
     cp -f "$SRC_JSON" "$TMP_JSON"
-    chown subsrv:subsrv "$TMP_JSON"
+    chown root:subsrv "$TMP_JSON"
     chmod 640 "$TMP_JSON"
     mv -f "$TMP_JSON" "$DST_JSON"
 fi
@@ -769,15 +786,15 @@ SRC_TXT="/etc/s-box/jhdy.txt"
 SRC_TXT_FALLBACK="/etc/s-box/jh_sub.txt"
 DST_TXT="/var/lib/subsrv/client.txt"
 if [ -f "$SRC_TXT" ]; then
-    TMP_TXT="/var/lib/subsrv/client.txt.tmp"
+    TMP_TXT="$(mktemp /var/lib/subsrv/.client.txt.XXXXXX)"
     cp -f "$SRC_TXT" "$TMP_TXT"
-    chown subsrv:subsrv "$TMP_TXT"
+    chown root:subsrv "$TMP_TXT"
     chmod 640 "$TMP_TXT"
     mv -f "$TMP_TXT" "$DST_TXT"
 elif [ -f "$SRC_TXT_FALLBACK" ]; then
-    TMP_TXT="/var/lib/subsrv/client.txt.tmp"
+    TMP_TXT="$(mktemp /var/lib/subsrv/.client.txt.XXXXXX)"
     cp -f "$SRC_TXT_FALLBACK" "$TMP_TXT"
-    chown subsrv:subsrv "$TMP_TXT"
+    chown root:subsrv "$TMP_TXT"
     chmod 640 "$TMP_TXT"
     mv -f "$TMP_TXT" "$DST_TXT"
 fi
@@ -815,10 +832,11 @@ TZNAME="$TZ_NAME"
 now_ym="\$(TZ=\$TZNAME date +%Y-%m)"
 tx="\$(cat /sys/class/net/"\$IFACE"/statistics/tx_bytes 2>/dev/null || echo 0)"
 
-tmp="\$(mktemp)"
+tmp="\$(mktemp /var/lib/subsrv/.tx_state.XXXXXX)"
 printf '{"ym":"%s","base_tx":%s}\n' "\$now_ym" "\$tx" > "\$tmp"
-install -o subsrv -g subsrv -m 640 "\$tmp" "\$STATE"
-rm -f "\$tmp"
+chown subsrv:subsrv "\$tmp"
+chmod 640 "\$tmp"
+mv -f "\$tmp" "\$STATE"
 echo "[reset_tx_baseline] \$(date -Is) IFACE=\$IFACE ym=\$now_ym base_tx=\$tx wrote=\$STATE"
 SH
 chmod +x /usr/local/bin/reset_tx_baseline.sh
@@ -879,7 +897,15 @@ echo "[7/8] 编写并启动动态订阅服务端 (Python)..."
 cat > /usr/local/bin/sub_server.py <<'PY'
 #!/usr/bin/env python3
 import json, os
+import re
 from http.server import BaseHTTPRequestHandler, HTTPServer
+try:
+    from http.server import ThreadingHTTPServer
+except ImportError:  # Python < 3.7
+    from socketserver import ThreadingMixIn
+
+    class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+        daemon_threads = True
 from urllib.parse import urlparse
 from datetime import datetime, timezone
 
@@ -915,6 +941,13 @@ ROUTE_MAP = {
     JSON_TOKEN_PATH: (JSON_PATH, "application/json; charset=utf-8"),
     TXT_TOKEN_PATH: (TXT_PATH, "text/plain; charset=utf-8"),
 }
+
+TOKEN_PATH_RE = re.compile(r"[0-9a-fA-F]{24,}")
+
+
+def redact_path(path):
+    return TOKEN_PATH_RE.sub("<token>", str(path))
+
 
 def pt_now():
     if ZoneInfo:
@@ -955,10 +988,10 @@ def load_state():
         return {}
 
 def save_state(ym, base_tx):
-    tmp = STATE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    # 服务以 subsrv 运行且目录归 root，无法创建临时文件；就地写入并拒绝符号链接
+    fd = os.open(STATE_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o640)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump({"ym": ym, "base_tx": int(base_tx)}, f, separators=(",", ":"))
-    os.replace(tmp, STATE_PATH)
 
 def month_used_tx_bytes_realtime():
     ym = current_ym_pt()
@@ -988,7 +1021,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._head_only = getattr(self, "_head_only", False)
         path = urlparse(self.path).path
-        log(f"{'HEAD' if self._head_only else 'GET'} {path} from {self.client_address[0]}")
+        log(f"{'HEAD' if self._head_only else 'GET'} {redact_path(path)} from {self.client_address[0]}")
 
         # 查找路由
         route = ROUTE_MAP.get(path)
@@ -1040,16 +1073,39 @@ def main():
     host = os.environ.get("SUB_LISTEN", "127.0.0.1")
     port = int(os.environ.get("SUB_PORT", "2080"))
     log(f"start listen={host}:{port} iface={IFACE} tz={TZ_NAME}")
-    log(f"  yaml: {YAML_TOKEN_PATH} -> {YAML_PATH}")
-    log(f"  json: {JSON_TOKEN_PATH} -> {JSON_PATH}")
-    log(f"  txt:  {TXT_TOKEN_PATH} -> {TXT_PATH}")
+    log(f"  yaml: {redact_path(YAML_TOKEN_PATH)} -> {YAML_PATH}")
+    log(f"  json: {redact_path(JSON_TOKEN_PATH)} -> {JSON_PATH}")
+    log(f"  txt:  {redact_path(TXT_TOKEN_PATH)} -> {TXT_PATH}")
     log(f"  state={STATE_PATH}")
-    HTTPServer((host, port), Handler).serve_forever()
+    Handler.timeout = 20
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    httpd.serve_forever()
 
 if __name__ == "__main__":
     main()
 PY
 chmod +x /usr/local/bin/sub_server.py
+
+# 订阅令牌只写入 root 可读的 EnvironmentFile，避免经 systemd D-Bus 属性泄露
+install -d -m 700 -o root -g root /etc/sub-srv
+ENV_FILE=/etc/sub-srv/sub-server.env
+install -m 600 -o root -g root /dev/null "$ENV_FILE"
+cat > "$ENV_FILE" <<ENV
+SUB_IFACE=$IFACE
+SUB_TOKEN_PATH=/sub/$TOKEN.yaml
+SUB_JSON_TOKEN_PATH=/sub/$TOKEN.json
+SUB_TXT_TOKEN_PATH=/sub/$TOKEN.txt
+SUB_YAML_PATH=/var/lib/subsrv/client.yaml
+SUB_JSON_PATH=/var/lib/subsrv/client.json
+SUB_TXT_PATH=/var/lib/subsrv/client.txt
+SUB_LIMIT_GIB=$TRAFFIC_LIMIT_GIB
+SUB_TZ=$TZ_NAME
+SUB_STATE_PATH=/var/lib/subsrv/tx_state.json
+SUB_LISTEN=127.0.0.1
+SUB_PORT=$BACKEND_PORT
+ENV
+chmod 600 "$ENV_FILE"
+chown root:root "$ENV_FILE"
 
 cat > /etc/systemd/system/sub-server.service <<UNIT
 [Unit]
@@ -1060,18 +1116,7 @@ Wants=network-online.target
 [Service]
 User=subsrv
 Group=subsrv
-Environment=SUB_IFACE=$IFACE
-Environment=SUB_TOKEN_PATH=/sub/$TOKEN.yaml
-Environment=SUB_JSON_TOKEN_PATH=/sub/$TOKEN.json
-Environment=SUB_TXT_TOKEN_PATH=/sub/$TOKEN.txt
-Environment=SUB_YAML_PATH=/var/lib/subsrv/client.yaml
-Environment=SUB_JSON_PATH=/var/lib/subsrv/client.json
-Environment=SUB_TXT_PATH=/var/lib/subsrv/client.txt
-Environment=SUB_LIMIT_GIB=$TRAFFIC_LIMIT_GIB
-Environment=SUB_TZ=$TZ_NAME
-Environment=SUB_STATE_PATH=/var/lib/subsrv/tx_state.json
-Environment=SUB_LISTEN=127.0.0.1
-Environment=SUB_PORT=$BACKEND_PORT
+EnvironmentFile=/etc/sub-srv/sub-server.env
 ExecStart=/usr/local/bin/sub_server.py
 Restart=always
 RestartSec=2
@@ -1104,6 +1149,8 @@ fi
 
 # 备份旧配置
 cp -a /etc/caddy/Caddyfile "/etc/caddy/Caddyfile.bak.$(date +%F_%H%M%S)" 2>/dev/null || true
+# 备份同样含订阅令牌，仅保留给 root
+chmod 600 /etc/caddy/Caddyfile.bak.* 2>/dev/null || true
 
 # ==========================================
 # Caddyfile 使用 handle 块实现互斥路由
@@ -1123,6 +1170,11 @@ cp -a /etc/caddy/Caddyfile "/etc/caddy/Caddyfile.bak.$(date +%F_%H%M%S)" 2>/dev/
 # (shell 会把 $2a、$14 等当作变量展开导致哈希损坏)
 # 解决方案：先用占位符写模板，再用 printf %s 原样替换密码哈希
 cat > /etc/caddy/Caddyfile <<EOF
+# 关闭本机 admin API：默认 127.0.0.1:2019 会把含令牌的完整配置暴露给任意本机用户
+{
+	admin off
+}
+
 $DOMAIN {
 	# 订阅文件的精确路径 (Clash Meta YAML + sing-box JSON + Shadowrocket TXT)
 	@sub_path {
@@ -1164,6 +1216,14 @@ p.write_text(p.read_text().replace("__PASSWORD_HASH_PLACEHOLDER__", h))
 PYEOF
 
 caddy fmt --overwrite /etc/caddy/Caddyfile
+
+# Caddyfile 含订阅令牌路径，仅允许 root 与 caddy 用户读取
+chmod 640 /etc/caddy/Caddyfile
+if getent group caddy >/dev/null 2>&1; then
+    chown root:caddy /etc/caddy/Caddyfile
+else
+    chown root:root /etc/caddy/Caddyfile
+fi
 
 # 先验证配置是否合法，再应用
 if caddy validate --config /etc/caddy/Caddyfile; then
