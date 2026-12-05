@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio_rustls::TlsAcceptor;
 
@@ -32,6 +33,7 @@ const INDEX_HTML_TEMPLATE: &str = include_str!("../templates/index.html");
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(1);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONCURRENT_CONNS: usize = 32;
@@ -112,9 +114,9 @@ impl ConnectionLimits {
         }
     }
 
-    fn try_acquire(&self, peer: Option<IpAddr>) -> Option<ConnPermit> {
+    fn try_acquire(&self, peer: IpAddr) -> Option<ConnPermit> {
         let global = self.global.clone().try_acquire_owned().ok()?;
-        let peer = peer.filter(|_| self.per_peer).map(|ip| ip.to_canonical());
+        let peer = self.per_peer.then(|| peer.to_canonical());
         if let Some(ip) = peer {
             let mut map = self.peers.lock().unwrap_or_else(|e| e.into_inner());
             let count = map.entry(ip).or_default();
@@ -208,7 +210,13 @@ enum LoopMode {
     Https {
         state: AppState,
         tls_rx: watch::Receiver<Option<Arc<rustls::ServerConfig>>>,
+        proxy_protocol: bool,
     },
+}
+
+enum Admission {
+    Direct(ConnPermit),
+    Xray(OwnedSemaphorePermit),
 }
 
 pub const SERVE_READY_REL: &str = "var/lib/vps-sub-meter/runtime/serve-ready.json";
@@ -246,7 +254,7 @@ pub async fn bind_server(
     let config = Config::load(&root)?;
     let mut bound_addrs = Vec::new();
     if config.is_ip_mode() {
-        let addr: SocketAddr = ([0, 0, 0, 0], config.server.http_fallback_port).into();
+        let addr: SocketAddr = ([127, 0, 0, 1], config.server.http_fallback_port).into();
         let listener = TcpListener::bind(addr).await?;
         bound_addrs.push(listener.local_addr()?.to_string());
         return Ok(BoundServer {
@@ -405,8 +413,9 @@ async fn run_bound_server(
                 LoopMode::Https {
                     state: primary_state,
                     tls_rx: tls_rx.clone(),
+                    proxy_protocol: config.xray_fronts_443(),
                 },
-                !config.xray_fronts_443(),
+                true,
             )));
 
             if let Some(extra_listener) = extra {
@@ -421,6 +430,7 @@ async fn run_bound_server(
                     LoopMode::Https {
                         state: extra_state,
                         tls_rx,
+                        proxy_protocol: false,
                     },
                     true,
                 )));
@@ -498,20 +508,56 @@ fn notify_systemd_ready() {
 fn notify_systemd_ready() {}
 
 async fn accept_loop(listener: TcpListener, mode: LoopMode, per_peer: bool) {
-    let limits = ConnectionLimits::new(per_peer);
+    let limits = Arc::new(ConnectionLimits::new(per_peer));
+    let expects_proxy_header = matches!(
+        mode,
+        LoopMode::Https {
+            proxy_protocol: true,
+            ..
+        }
+    );
+    let proxy_headers = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
+        let Ok((mut stream, addr)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
-        let peer = stream.peer_addr().ok().map(|a| a.ip());
-        let Some(permit) = limits.try_acquire(peer) else {
-            drop(stream);
-            continue;
+        let socket_peer = addr.ip();
+        let admission = if expects_proxy_header {
+            if !socket_peer.is_loopback() {
+                continue;
+            }
+            let Ok(slot) = Arc::clone(&proxy_headers).try_acquire_owned() else {
+                continue;
+            };
+            Admission::Xray(slot)
+        } else {
+            let Some(permit) = limits.try_acquire(socket_peer) else {
+                continue;
+            };
+            Admission::Direct(permit)
         };
+        let limits = Arc::clone(&limits);
         let m = mode.clone();
         tokio::spawn(async move {
-            let _p = permit;
+            let (peer, _permit) = match admission {
+                Admission::Direct(permit) => (socket_peer, permit),
+                Admission::Xray(slot) => {
+                    let source = tokio::time::timeout(
+                        PROXY_HEADER_TIMEOUT,
+                        xray_peer(&mut stream, socket_peer),
+                    )
+                    .await;
+                    drop(slot);
+                    let Ok(Some(peer)) = source else {
+                        return;
+                    };
+                    let Some(permit) = limits.try_acquire(peer) else {
+                        return;
+                    };
+                    (peer, permit)
+                }
+            };
             match m {
                 LoopMode::Acme { root } => {
                     let svc = service_fn(move |req: Request<Incoming>| {
@@ -535,7 +581,7 @@ async fn accept_loop(listener: TcpListener, mode: LoopMode, per_peer: bool) {
                             ua.as_deref(),
                             accept.as_deref(),
                             &state,
-                            peer,
+                            Some(http_request_source(state.kind, peer, req.headers())),
                         ));
                         async { Ok::<_, std::convert::Infallible>(resp) }
                     });
@@ -545,7 +591,7 @@ async fn accept_loop(listener: TcpListener, mode: LoopMode, per_peer: bool) {
                     )
                     .await;
                 }
-                LoopMode::Https { state, tls_rx } => {
+                LoopMode::Https { state, tls_rx, .. } => {
                     let Some(tls_cfg) = tls_rx.borrow().clone() else {
                         return;
                     };
@@ -565,7 +611,7 @@ async fn accept_loop(listener: TcpListener, mode: LoopMode, per_peer: bool) {
                             ua.as_deref(),
                             accept.as_deref(),
                             &state,
-                            peer,
+                            Some(peer),
                         ));
                         async { Ok::<_, std::convert::Infallible>(resp) }
                     });
@@ -578,6 +624,57 @@ async fn accept_loop(listener: TcpListener, mode: LoopMode, per_peer: bool) {
             }
         });
     }
+}
+
+async fn xray_peer(stream: &mut TcpStream, socket_peer: IpAddr) -> Option<IpAddr> {
+    let mut first = [0u8; 1];
+    if stream.peek(&mut first).await.ok()? == 0 {
+        return None;
+    }
+    // Direct TLS on this loopback listener covers local probes and rollback to older Xray configs.
+    if first[0] == 0x16 {
+        return Some(socket_peer);
+    }
+    read_proxy_source(stream).await
+}
+
+// The loopback Xray outbound emits an address-only PROXY v2 TCP header before TLS.
+async fn read_proxy_source(stream: &mut (impl AsyncRead + Unpin)) -> Option<IpAddr> {
+    const SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
+    let mut header = [0u8; 16];
+    stream.read_exact(&mut header).await.ok()?;
+    if &header[..12] != SIGNATURE || header[12] != 0x21 {
+        return None;
+    }
+    let addr_len = u16::from_be_bytes([header[14], header[15]]);
+    match (header[13], addr_len) {
+        (0x11, 12) => {
+            let mut addresses = [0u8; 12];
+            stream.read_exact(&mut addresses).await.ok()?;
+            Some(std::net::Ipv4Addr::from(<[u8; 4]>::try_from(&addresses[..4]).ok()?).into())
+        }
+        (0x21, 36) => {
+            let mut addresses = [0u8; 36];
+            stream.read_exact(&mut addresses).await.ok()?;
+            Some(std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&addresses[..16]).ok()?).into())
+        }
+        _ => None,
+    }
+}
+
+// Only the dedicated loopback listener accepts source metadata from Cloudflare Tunnel.
+fn http_request_source(kind: ListenerKind, peer: IpAddr, headers: &hyper::HeaderMap) -> IpAddr {
+    if kind == ListenerKind::ArgoLoopback && peer.is_loopback() {
+        let mut sources = headers.get_all("cf-connecting-ip").iter();
+        if let Some(source) = sources.next()
+            && sources.next().is_none()
+            && let Ok(value) = source.to_str()
+            && let Ok(ip) = value.parse()
+        {
+            return ip;
+        }
+    }
+    peer
 }
 
 async fn watch_tls_material(
@@ -805,11 +902,7 @@ fn route_request(
     state: &AppState,
     peer: Option<IpAddr>,
 ) -> Response<Full<Bytes>> {
-    // Public listeners enforce per-IP token bucket; loopback/Xray-forwarded skip IP throttling.
-    if state.kind != ListenerKind::ArgoLoopback
-        && let Some(ip) = peer
-        && !ip.is_loopback()
-    {
+    if let Some(ip) = peer.map(|ip| ip.to_canonical()) {
         let mut budget = state.budget.lock().unwrap_or_else(|e| e.into_inner());
         if budget.acquire(ip, Instant::now()).is_err() {
             return Response::builder()
@@ -1276,27 +1369,29 @@ fn build_index_html(
             Some(&sb_qr),
         );
     }
-    push_card(
-        "Shadowrocket 扫码订阅 (推荐)",
-        "使用 Shadowrocket 首页左上角扫码，或在手机浏览器直接一键导入。",
-        &sr_sub_url,
-        &sr_sub_url,
-        Some(&sr_sub_url),
-    );
-    push_card(
-        "Shadowrocket / 通用 Base64",
-        "粘贴至 Shadowrocket 或 v2rayN 订阅地址。",
-        &sr_url,
-        &sr_url,
-        None,
-    );
-    push_card(
-        "明文 URI 列表",
-        "每行一条分享链接。",
-        &uri_url,
-        &uri_url,
-        None,
-    );
+    if !uri_txt.is_empty() {
+        push_card(
+            "Shadowrocket 扫码订阅 (推荐)",
+            "使用 Shadowrocket 首页左上角扫码，或在手机浏览器直接一键导入。",
+            &sr_sub_url,
+            &sr_sub_url,
+            Some(&sr_sub_url),
+        );
+        push_card(
+            "Shadowrocket / 通用 Base64",
+            "粘贴至 Shadowrocket 或 v2rayN 订阅地址。",
+            &sr_url,
+            &sr_url,
+            None,
+        );
+        push_card(
+            "明文 URI 列表",
+            "每行一条分享链接。",
+            &uri_url,
+            &uri_url,
+            None,
+        );
+    }
 
     const COMPACT_NODE_THRESHOLD: usize = 6;
     let nodes_section = if node_names.len() <= COMPACT_NODE_THRESHOLD {
@@ -1769,6 +1864,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn xray_source_header_preserves_ipv4_ipv6_and_tls_bytes() {
+        let prefix = b"\r\n\r\n\0\r\nQUIT\n";
+        let ipv4 = [203, 0, 113, 12, 127, 0, 0, 1, 0x80, 0x00, 0x20, 0xfb];
+        let mut ipv6 = [0u8; 36];
+        ipv6[..16].copy_from_slice(
+            &"2001:db8::1"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
+        for (family, addresses, source) in [
+            (0x11, ipv4.as_slice(), "203.0.113.12"),
+            (0x21, ipv6.as_slice(), "2001:db8::1"),
+        ] {
+            let header = [
+                prefix.as_slice(),
+                &[0x21, family, 0, addresses.len() as u8],
+                addresses,
+                &[0x16],
+            ]
+            .concat();
+            let mut stream = header.as_slice();
+            assert_eq!(
+                read_proxy_source(&mut stream).await,
+                Some(source.parse().unwrap())
+            );
+            assert_eq!(stream, &[0x16]);
+        }
+        let truncated = [prefix.as_slice(), &[0x21, 0x11, 0, 12], &ipv4[..4]].concat();
+        assert!(read_proxy_source(&mut truncated.as_slice()).await.is_none());
+    }
+
+    #[test]
+    fn argo_limits_each_trusted_source_and_ignores_headers_on_direct_ingress() {
+        let fallback = "127.0.0.1".parse().unwrap();
+        let kind = ListenerKind::ArgoLoopback;
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("cf-connecting-ip", "203.0.113.4".parse().unwrap());
+        let first = http_request_source(kind, fallback, &headers);
+        assert_eq!(first, "203.0.113.4".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            http_request_source(ListenerKind::FallbackHttp, fallback, &headers),
+            fallback
+        );
+        let now = Instant::now();
+        let mut budget = IpBudget::new();
+        for _ in 0..RATE_BURST {
+            budget.acquire(first, now).unwrap();
+        }
+        assert!(budget.acquire(first, now).is_err());
+        headers.insert("cf-connecting-ip", "203.0.113.9".parse().unwrap());
+        assert!(
+            budget
+                .acquire(http_request_source(kind, fallback, &headers), now)
+                .is_ok()
+        );
+        headers.append("cf-connecting-ip", "203.0.113.4".parse().unwrap());
+        assert_eq!(http_request_source(kind, fallback, &headers), fallback);
+    }
+
+    #[tokio::test]
     async fn direct_ip_and_argo_serve_separate_subscriptions_after_preferred_ip_update() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpStream;
@@ -1799,6 +1955,10 @@ mod tests {
 
         drop((direct_port, argo_port));
         let bound = bind_server(root.to_path_buf()).await.unwrap();
+        assert_eq!(
+            bound.bound_addrs,
+            [format!("127.0.0.1:{}", cfg.server.http_fallback_port)]
+        );
         let server = tokio::spawn(run_bound_server(bound));
         let token = sec.primary_token().unwrap();
         let fetch = |port| async move {
@@ -1826,7 +1986,7 @@ mod tests {
         assert_eq!(
             direct.0,
             format!(
-                "http://203.0.113.10:{}/sub/{token}/index",
+                "http://127.0.0.1:{}/sub/{token}/index",
                 cfg.server.http_fallback_port
             )
         );
@@ -1859,7 +2019,7 @@ mod tests {
         // Hold operation lock (simulates `vsm apply` waiting for serve readiness)
         let _op_lock = store::lock_exclusive(&root.join(crate::config::VAR_DIR)).unwrap();
 
-        // Occupy a random local TCP port on 0.0.0.0 and configure HTTP fallback to use it
+        // Occupy a local TCP port and configure HTTP fallback to use it
         let occupied = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
         let occupied_port = occupied.local_addr().unwrap().port();
         let mut cfg = Config {

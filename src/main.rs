@@ -186,7 +186,7 @@ fn run(root: &Path, command: Commands) -> Result<(), String> {
             }
             let sub_proto = if cfg.is_ip_mode() {
                 format!(
-                    "HTTP (明文 :{}，未配置域名，建议运行 ly 选择 6 绑定域名启用 HTTPS)",
+                    "HTTP（仅本机 127.0.0.1:{}，远程订阅可用 SSH 转发、Argo 或域名 HTTPS）",
                     cfg.server.http_fallback_port
                 )
             } else if cfg.server.https_port == 443 {

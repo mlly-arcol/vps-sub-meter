@@ -520,9 +520,8 @@ impl Config {
 
     pub fn subscription_base_url(&self, token: &str) -> String {
         if self.is_ip_mode() {
-            let host = format_url_host(&self.public_ip);
             format!(
-                "http://{host}:{}/sub/{token}",
+                "http://127.0.0.1:{}/sub/{token}",
                 self.server.http_fallback_port
             )
         } else if self.server.https_port == 443 {
@@ -551,7 +550,7 @@ impl Config {
         if self.is_ip_mode() {
             out.push(ListenerSpec {
                 transport: Transport::Tcp,
-                bind: "0.0.0.0".into(),
+                bind: "127.0.0.1".into(),
                 port: self.server.http_fallback_port,
                 end_port: None,
                 purpose: "http-fallback".into(),

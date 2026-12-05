@@ -136,6 +136,47 @@ def gen_expired_cert(work: Path, cert_out: Path, key_out: Path, san_dns: str) ->
 
 
 class CertValidationTests(unittest.TestCase):
+    def test_certificate_reload_records_only_successful_service_updates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert_dir = root / "sub.example.com"
+            cert_dir.mkdir()
+            (cert_dir / "fullchain.pem").write_text("certificate")
+            (cert_dir / "privkey.pem").write_text("key")
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            commands = {
+                "getent": "exit 0",
+                "chown": "exit 0",
+                "systemctl": (
+                    'case "$1" in\n'
+                    '  show) printf "loaded\\n";;\n'
+                    '  try-restart) [[ $2 != vps-sub-meter-singbox.service || $FAIL_RELOAD == 0 ]];;\n'
+                    '  try-reload-or-restart) exit 0;;\n'
+                    '  *) exit 1;;\n'
+                    'esac'
+                ),
+            }
+            for name, body in commands.items():
+                command = fake_bin / name
+                command.write_text(f"#!/usr/bin/env bash\n{body}\n", newline="\n")
+                command.chmod(0o755)
+            env = {
+                "PATH": f"{to_bash_path(fake_bin)}:{os.environ['PATH']}",
+                "VSM_ROOT": "/",
+                "VSM_BIN": to_bash_path(root / "no-vsm"),
+                "CERT_BASE": to_bash_path(root),
+                "CONFIG_FILE": to_bash_path(root / "no-config"),
+                "FAIL_RELOAD": "1",
+            }
+            script = f'bash "{to_bash_path(REPO_ROOT / "scripts/cert.sh")}" reload sub.example.com'
+            marker = cert_dir / ".loaded-fingerprint"
+            self.assertNotEqual(run_bash(script, env).returncode, 0)
+            self.assertFalse(marker.exists())
+            retry = run_bash(script, {**env, "FAIL_RELOAD": "0"})
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertTrue(marker.is_file())
+
     def test_acme_bootstrap_rejects_unverified_archive_before_extracting(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -83,7 +83,8 @@ pub fn compile_xray_server(
             "tag": "to-vsm-https",
             "protocol": "freedom",
             "settings": {
-                "redirect": format!("127.0.0.1:{}", config.server.loopback_https_port)
+                "redirect": format!("127.0.0.1:{}", config.server.loopback_https_port),
+                "proxyProtocol": 2
             }
         }));
         outbounds.push(json!({
@@ -437,6 +438,7 @@ mod tests {
         let xray: Value = serde_json::from_str(compiled.xray_server.as_deref().unwrap()).unwrap();
         assert_eq!(xray["inbounds"][0]["tag"], "sni-demux-443");
         assert_eq!(xray["routing"]["rules"][0]["outboundTag"], "to-vsm-https");
+        assert_eq!(xray["outbounds"][2]["settings"]["proxyProtocol"], 2);
         assert_eq!(
             xray["routing"]["rules"][1]["outboundTag"],
             "to-reality-local"

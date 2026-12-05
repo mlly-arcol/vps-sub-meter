@@ -88,6 +88,9 @@ pub trait HostOps {
     fn is_enabled(&self, unit: &str) -> bool;
     fn unit_exists(&self, root: &Path, unit: &str) -> bool;
     fn main_pid(&self, unit: &str) -> Option<u32>;
+    fn serve_binary_is_current(&self, _pid: u32) -> bool {
+        true
+    }
     fn apply_hy2(&self, spec: &Hy2RuleSpec) -> Result<(), ApplyError>;
     fn cleanup_hy2(&self) -> Result<(), ApplyError>;
     fn hy2_rule_matches(&self, expected: Option<&Hy2RuleSpec>) -> bool;
@@ -163,6 +166,21 @@ impl HostOps for LiveHostOps {
             .parse::<u32>()
             .ok()
             .filter(|&pid| pid > 0)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn serve_binary_is_current(&self, pid: u32) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        match (
+            fs::metadata(format!("/proc/{pid}/exe")),
+            fs::metadata("/usr/local/bin/vps-sub-meter"),
+        ) {
+            (Ok(running), Ok(installed)) => {
+                (running.dev(), running.ino()) == (installed.dev(), installed.ino())
+            }
+            _ => false,
+        }
     }
 
     fn apply_hy2(&self, spec: &Hy2RuleSpec) -> Result<(), ApplyError> {
@@ -1040,11 +1058,13 @@ fn execute_differential_commit(
         xray.switch(ops, &["stop"])?;
     }
 
-    // Reconcile vps-sub-meter.service only when listener/TLS/unit changed or service isn't active.
     let serve_was_active = ops.is_active(serve.unit);
     let old_serve_pid = ops.main_pid(serve.unit);
-    let serve_needs_restart =
-        !serve_was_active || vsm_unit_changed || serve_listener_or_tls_changed(old_config, config);
+    let serve_binary_changed = old_serve_pid.is_some_and(|pid| !ops.serve_binary_is_current(pid));
+    let serve_needs_restart = !serve_was_active
+        || serve_binary_changed
+        || vsm_unit_changed
+        || serve_listener_or_tls_changed(old_config, config);
     if !ops.is_enabled(serve.unit) {
         ops.systemctl(&["enable", serve.unit])?;
     }
@@ -1427,6 +1447,7 @@ mod tests {
         calls: RefCell<Vec<String>>,
         fail_command: Option<&'static str>,
         ufw_warning: Option<String>,
+        serve_binary_current: bool,
     }
 
     impl FakeHostOps {
@@ -1439,6 +1460,7 @@ mod tests {
                 calls: RefCell::new(Vec::new()),
                 fail_command: None,
                 ufw_warning: None,
+                serve_binary_current: true,
             }
         }
     }
@@ -1523,6 +1545,10 @@ mod tests {
         fn hy2_rule_matches(&self, expected: Option<&Hy2RuleSpec>) -> bool {
             self.hy2.borrow().as_ref() == expected
         }
+        fn serve_binary_is_current(&self, _pid: u32) -> bool {
+            self.serve_binary_current
+        }
+
         fn sync_ufw(&self, _specs: &[String]) -> Option<String> {
             self.ufw_warning.clone()
         }
@@ -1658,6 +1684,13 @@ mod tests {
         assert!(!rep3.xray_restarted);
         assert!(!rep3.serve_restarted);
         assert_eq!(ops.hy2.borrow().as_ref().unwrap().range, "31000-35000");
+
+        ops.serve_binary_current = false;
+        let updated = apply_with_ops(root, None, None, &ops, None).unwrap();
+        assert!(updated.serve_restarted);
+        assert!(!updated.xray_restarted);
+        assert!(!updated.singbox_restarted);
+        ops.serve_binary_current = true;
 
         // 3. Runtime drift (e.g. sing-box stopped + hy2 nft table wiped): repeat apply heals both!
         ops.active
@@ -1884,7 +1917,7 @@ mod tests {
     }
 
     #[test]
-    fn collects_http_fallback_port_in_ip_mode() {
+    fn excludes_loopback_http_from_public_firewall_ports() {
         let cfg = Config {
             domain: String::new(),
             public_ip: "203.0.113.10".into(),
@@ -1894,7 +1927,6 @@ mod tests {
         assert_eq!(
             ports,
             vec![
-                "2080/tcp",
                 "443/tcp",
                 "2053/tcp",
                 "2083/tcp",

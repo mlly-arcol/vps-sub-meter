@@ -998,7 +998,9 @@ render_main_menu_body() {
       if [[ $https_on == true ]]; then
         proto_label=$(paint 32 "HTTPS (${host_addr})")
       else
-        proto_label=$(paint 33 "HTTP 明文 (${host_addr})")
+        local local_sub_port
+        local_sub_port=$(jq -r '.server.http_fallback_port' <<<"$DASH_CONFIG_JSON")
+        proto_label=$(paint 33 "仅本机 HTTP (127.0.0.1:${local_sub_port})")
       fi
       local sub_name_disp argo_name_disp=''
       sub_name_disp=$(paint '1;36' "${DASH_PROFILE_NAME:-VPS 5Proto-PQC}")
@@ -1388,7 +1390,7 @@ initialize() {
     (if .plan then "  需要内核：\([.plan.required_cores[] | select(.enabled) | .name] | join(", "))  预期常驻进程：\(.plan.expected_resident_processes | length) 个 (\(.plan.expected_resident_processes | join(", ")))" else empty end)' <<<"$candidate" || return 1
   print_port_conflicts "$candidate" || return 1
   if [[ $mode == ip ]]; then
-    printf '警告：未配置域名，订阅使用明文 HTTP。请通过可信渠道导入带证书指纹的客户端配置，或绑定域名启用 HTTPS。\n' >&2
+    printf '订阅 HTTP 仅监听本机。可使用 SSH 转发、Argo 或域名 HTTPS 在远程设备上导入。\n' >&2
   else
     https_port=$(jq -r '.config.server.https_port' <<<"$candidate") || return 1
     if [[ $https_port == 443 ]]; then

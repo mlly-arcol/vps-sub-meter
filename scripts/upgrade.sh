@@ -389,7 +389,7 @@ print("\x1f".join(str(x).replace("\x1f", " ") for x in [
         if [[ "$https_on" == "true" ]]; then
           sub_proto="https://${sub_addr} (HTTPS)"
         else
-          sub_proto="http://${sub_addr} (HTTP 明文)"
+          sub_proto="仅本机 HTTP (127.0.0.1)"
         fi
         local lim_disp
         lim_disp=$( [[ "$lim_b" =~ ^[0-9]+$ && "$lim_b" -gt 0 ]] && check_format_iec "$lim_b" || printf '不限' )
@@ -411,7 +411,7 @@ print("\x1f".join(str(x).replace("\x1f", " ") for x in [
       if [[ -n "$cfg_dom" ]]; then
         sub_proto="https://${cfg_dom} (HTTPS)"
       elif [[ -n "$cfg_ip" ]]; then
-        sub_proto="http://${cfg_ip} (HTTP 明文)"
+        sub_proto="仅本机 HTTP (127.0.0.1)"
       fi
     fi
 
@@ -773,5 +773,8 @@ if [[ "$EXISTING_GEN" == sbctl && -s /etc/cloudflared/sbctl-argo.token ]] \
   bash /usr/local/lib/vps-sub-meter/argo.sh setup --token-stdin <<<"$(cat /etc/cloudflared/sbctl-argo.token)"
 fi
 /usr/local/bin/vsm status
+if [[ "$EXISTING_GEN" == sub-srv-v1 ]]; then
+  echo "已为旧版订阅生成新令牌，请重新导入订阅。"
+fi
 echo "升级完成！可运行 \`vsm sub --qr\` 获取订阅，或运行 \`ly\` 打开交互菜单。"
 }

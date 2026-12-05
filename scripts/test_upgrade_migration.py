@@ -63,7 +63,14 @@ class UpgradeAndMigrationTests(unittest.TestCase):
 
             sec = json.loads((root / "etc/vps-sub-meter/secrets.json").read_text(encoding="utf-8"))
             self.assertEqual(len(sec["tokens"]), 1)
-            self.assertEqual(sec["tokens"][0]["token"], "tok_v1_example_abcdef1234567890")
+            token = sec["tokens"][0]["token"]
+            self.assertNotEqual(token, "tok_v1_example_abcdef1234567890")
+            self.assertRegex(token, r"^[A-Za-z0-9_-]{43}$")
+            run_migration(root, check_only=False)
+            self.assertEqual(
+                json.loads((root / "etc/vps-sub-meter/secrets.json").read_text())["tokens"][0]["token"],
+                token,
+            )
 
             tx = json.loads((root / "var/lib/vps-sub-meter/runtime/traffic-state.json").read_text(encoding="utf-8"))
             self.assertEqual(tx["accumulated_rx"], 4000)

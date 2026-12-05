@@ -325,15 +325,16 @@ pub fn compile_direct_clients(
                 "server_name": sni
             }
         }));
-        uris.push(format!(
-            "anytls://{}@{}:{}/?insecure={}&sni={}&fp=chrome#{}",
-            pct(&s.password),
-            format_url_host(host),
-            n.port,
-            u8::from(ip_mode),
-            pct(sni),
-            pct(&n.name)
-        ));
+        if !ip_mode {
+            uris.push(format!(
+                "anytls://{}@{}:{}/?insecure=0&sni={}&fp=chrome#{}",
+                pct(&s.password),
+                format_url_host(host),
+                n.port,
+                pct(sni),
+                pct(&n.name)
+            ));
+        }
     }
 
     if config.nodes.hysteria2_hop.enabled {
@@ -453,16 +454,17 @@ pub fn compile_direct_clients(
                 "alpn": ["h3"]
             }
         }));
-        uris.push(format!(
-            "tuic://{}:{}@{}:{}?congestion_control=bbr&udp_relay_mode=native&alpn=h3&insecure={}&sni={}#{}",
-            pct(&s.uuid),
-            pct(&s.password),
-            format_url_host(host),
-            n.port,
-            u8::from(ip_mode),
-            pct(sni),
-            pct(&n.name)
-        ));
+        if !ip_mode {
+            uris.push(format!(
+                "tuic://{}:{}@{}:{}?congestion_control=bbr&udp_relay_mode=native&alpn=h3&insecure=0&sni={}#{}",
+                pct(&s.uuid),
+                pct(&s.password),
+                format_url_host(host),
+                n.port,
+                pct(sni),
+                pct(&n.name)
+            ));
+        }
     }
 
     if let Some(pins) = &fingerprints {
@@ -974,6 +976,8 @@ mod tests {
         assert!(bundle.uri_txt.contains(&format!("&pcs={CERT_PIN}#")));
         assert!(bundle.uri_txt.contains(&format!("&pinSHA256={CERT_PIN}#")));
         assert!(!bundle.uri_txt.contains("allowInsecure"));
+        assert!(!bundle.uri_txt.contains("anytls://"));
+        assert!(!bundle.uri_txt.contains("tuic://"));
     }
 
     #[test]

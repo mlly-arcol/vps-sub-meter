@@ -66,7 +66,7 @@ pub static ARTIFACT_FORMATS: &[ArtifactFormat] = &[
         mime: "text/plain; charset=utf-8",
         attachment_ext: Some("txt"),
         qr_route: "qr/shadowrocket.svg",
-        content: |bundle| Some(&bundle.shadowrocket_txt),
+        content: |bundle| (!bundle.shadowrocket_txt.is_empty()).then_some(&bundle.shadowrocket_txt),
     },
     ArtifactFormat {
         id: "uri",
@@ -75,7 +75,7 @@ pub static ARTIFACT_FORMATS: &[ArtifactFormat] = &[
         mime: "text/plain; charset=utf-8",
         attachment_ext: None,
         qr_route: "qr/uri.svg",
-        content: |bundle| Some(&bundle.uri_txt),
+        content: |bundle| (!bundle.uri_txt.is_empty()).then_some(&bundle.uri_txt),
     },
     #[cfg(test)]
     ArtifactFormat {
@@ -97,7 +97,7 @@ impl ArtifactFormat {
                 .argo_files
                 .iter()
                 .any(|file| file == self.filename),
-            ("clash" | "shadowrocket" | "uri", _) => true,
+            ("clash", _) => true,
             (_, true) => generation
                 .argo_files
                 .iter()

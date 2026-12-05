@@ -20,7 +20,7 @@
 
 REALITY 新装默认 SNI 是 `www.icloud.com`，来自 `/etc/vps-sub-meter/templates/default-config.toml` 的 `[nodes.vless_reality_pqc]` → `decoy_sni`，编辑模板即可调整新装默认值。已有部署应在主配置 `/etc/vps-sub-meter/config.toml` 里编辑同一字段，运行 `vsm apply` 后刷新客户端订阅。
 
-另可选原生集成 **Cloudflare Argo 隧道优选订阅**。无域名直连 IP 模式可同时启用 Argo。直连订阅使用 `http://<VPS IP>:<http_fallback_port>/sub/…`，Argo 订阅使用 `https://<argo.sub_domain>/sub/…`，两个链接分别提供各自的节点配置。`ly` 的 `2. 查看订阅与二维码` 可选直连或 Argo，再选客户端格式。`7. 管理 Argo 隧道` 可检查本机与公网订阅。Argo 节点和订阅域名的 DNS 需指向该隧道，域名相同时本机生成的回源规则按 URL 路径分流。若在 Cloudflare 控制台配置了回源规则，也应将 `/sub/…` 指向 Argo 订阅回源端口，并将节点 WebSocket 路径指向对应 WS 入站。
+另可选原生集成 **Cloudflare Argo 隧道优选订阅**。无域名直连 IP 模式可同时启用 Argo。本机订阅使用 `http://127.0.0.1:<http_fallback_port>/sub/…`，可通过 SSH 转发访问。公网 Argo 订阅使用 `https://<argo.sub_domain>/sub/…`，两个链接分别提供各自的节点配置。`ly` 的 `2. 查看订阅与二维码` 可选直连或 Argo，再选客户端格式。`7. 管理 Argo 隧道` 可检查本机与公网订阅。Argo 节点和订阅域名的 DNS 需指向该隧道，域名相同时本机生成的回源规则按 URL 路径分流。若在 Cloudflare 控制台配置了回源规则，也应将 `/sub/…` 指向 Argo 订阅回源端口，并将节点 WebSocket 路径指向对应 WS 入站。
 
 在 `ly` → `7. 管理 Argo 隧道` → `1. 配置并启用` 或 `5. 更新优选 IP` 中，可用逗号或空格分隔多个公网 IPv4 地址。回车保留当前设置，输入 `清空` 仅使用隧道域名，输入 `文件` 则从 `preferred_ips_file` 读取（默认 `/etc/vps-sub-meter/argo-ips.txt`）。文件支持混用换行、空格、制表符和中英文逗号，`#` 后的行内内容视为注释。文件内的有效公网 IPv4 会按首次出现的顺序去重，项目不限制优选 IP 的数量。更新文件或直接编辑 `config.toml` 中 `[argo]` 下的 `preferred_ips` 后，运行 `vsm apply` 使变更生效。
 
@@ -102,9 +102,9 @@ vsm traffic checkpoint # 立即刷新流量账本到磁盘
 
 `ly` 的 `12. 证书管理` 显示当前证书的签发者和有效期，也可续期、同步或申请域名证书。IP 模式可补齐自签证书并重新发布订阅。
 
-域名模式使用常规 TLS 证书验证。IP 模式在 Mihomo 配置中固定服务器证书的 SHA-256 指纹，在 sing-box 配置中固定证书公钥的 SHA-256 指纹。XHTTP 分享链接使用 `pcs`，Hysteria2 链接使用 `pinSHA256`，需要客户端支持对应字段。IP 模式的 AnyTLS、TUIC 分享链接仍使用兼容参数跳过证书验证。对证书验证有要求时，优先使用 Mihomo 或 sing-box 的完整配置。
+域名模式使用常规 TLS 证书验证。IP 模式在 Mihomo 配置中固定服务器证书的 SHA-256 指纹，在 sing-box 配置中固定证书公钥的 SHA-256 指纹。XHTTP 分享链接使用 `pcs`，Hysteria2 链接使用 `pinSHA256`，需要客户端支持对应字段。IP 模式的 AnyTLS、TUIC 节点通过带指纹的 Mihomo 或 sing-box 完整配置发布。
 
-IP 模式的直连订阅通过 HTTP 发布，其中包含连接凭据和指纹。请通过 SSH 等可信渠道获取配置并导入，或绑定域名启用 HTTPS。手动更换 IP 模式证书后，运行 `vsm apply` 重新生成配置，再用 `cert.sh reload www.bing.com` 让内核加载证书，并通过可信渠道刷新客户端。
+IP 模式的 HTTP 订阅仅监听本机，其中包含连接凭据和指纹。远程设备可通过 SSH 转发访问，或改用 Argo 或域名 HTTPS 订阅。代理节点继续使用 VPS 的公网地址。手动更换 IP 模式证书后，运行 `vsm apply` 重新生成配置，再用 `cert.sh reload www.bing.com` 让内核加载证书，并通过可信渠道刷新客户端。
 
 节点和 Argo 在 `config.toml` 中编辑，保存后执行 `vsm apply`。Argo 隧道部署用 `argo.sh setup` 隐藏输入 Token，自动化可用 `argo.sh setup --token-stdin` 从标准输入读取。组件更新用 `cores.sh update`，证书续期用 `cert.sh renew`，内核参数调优用 `net.sh tune-sysctl`。这些脚本安装在 `/usr/local/lib/vps-sub-meter/`。
 

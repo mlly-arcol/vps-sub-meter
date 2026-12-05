@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import shutil
 import socket
@@ -849,12 +850,8 @@ def prepare_sub_srv_v1_plan(root: Path) -> tuple[dict, dict]:
         reset_day = max(1, min(31, int(conf["RESET_DAY"])))
     reset_time = f"{reset_hour:02d}:{reset_min:02d}"
 
-    tok = conf.get("TOKEN", "").strip()
-    tokens = (
-        [{"name": "v1-migrated", "token": tok, "created_at": int(time.time())}]
-        if len(tok) >= 16
-        else []
-    )
+    # Legacy URLs were exposed in systemd unit properties and service logs.
+    tokens = [{"name": "default", "token": secrets.token_urlsafe(32), "created_at": int(time.time())}]
 
     cur_rx = read_sysfs_counter(root, interface, "rx")
     cur_tx = read_sysfs_counter(root, interface, "tx")

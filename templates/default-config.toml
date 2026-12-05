@@ -8,11 +8,12 @@ ipv4_only = true
 latency_probe_url = "https://www.gstatic.com/generate_204"
 
 [server]
-# auto：域名使用项目 ACME，IP 使用原有 HTTP 模式。共用网站可改为 external。
+# auto：域名使用项目 ACME，IP 模式的 HTTP 订阅仅监听本机。共用网站可改为 external。
 cert_mode = "auto"
 acme_port = 80
 https_port = 443
 loopback_https_port = 8444
+# IP 模式的本机订阅端口，可通过 SSH 转发。
 http_fallback_port = 2080
 
 [traffic]

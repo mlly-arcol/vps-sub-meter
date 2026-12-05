@@ -537,9 +537,7 @@ pub fn sub(root: &Path, args: SubArgs) -> Result<(), String> {
         (direct_base, &config.profile_name)
     };
     if !args.argo && config.is_ip_mode() {
-        eprintln!(
-            "提示: 直连订阅使用明文 HTTP。请通过可信渠道导入客户端配置，或在 ly 选择「6. 配置 / 切换域名 (HTTPS)」绑定域名。"
-        );
+        eprintln!("提示：此订阅仅限本机，可通过 SSH 转发访问。远程订阅可使用 Argo 或域名 HTTPS。");
     }
     println!("订阅名称:     {profile_name}");
     println!("通用订阅:     {base} (自动识别 Clash/sing-box/Shadowrocket/浏览器)");
@@ -596,6 +594,11 @@ fn subscription_links(
                     .node_views()
                     .iter()
                     .any(|node| node.enabled && node.sing_box_compatible),
+                "shadowrocket" | "uri" if !argo && cfg.is_ip_mode() => {
+                    cfg.nodes.vless_reality_pqc.enabled
+                        || cfg.nodes.vless_xhttp_pqc.enabled
+                        || cfg.nodes.hysteria2_hop.enabled
+                }
                 "clash" | "shadowrocket" | "uri" => true,
                 _ => false,
             },

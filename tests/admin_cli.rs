@@ -678,7 +678,7 @@ fn bash_menu_domain_config_switches_ip_http_to_https() {
         before_sub["direct"]["clash"]
             .as_str()
             .unwrap()
-            .starts_with("http://203.0.113.20:2080/sub/")
+            .starts_with("http://127.0.0.1:2080/sub/")
     );
     assert_eq!(sandbox.json(&["status", "--json"])["https_enabled"], false);
 

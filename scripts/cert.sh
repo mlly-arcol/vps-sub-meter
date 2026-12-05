@@ -108,13 +108,35 @@ fix_perms_only() {
 }
 
 fix_perms_and_reload() {
-  local domain=${1:?missing domain}
-  fix_perms_only "$domain"
-  if [[ "$VSM_ROOT" == "/" ]] && command -v systemctl >/dev/null 2>&1; then
-    if [[ $(read_configured_cert_mode) == external ]]; then return 0; fi
-    systemctl try-reload-or-restart vps-sub-meter.service 2>/dev/null || true
-    systemctl try-restart vps-sub-meter-xray.service 2>/dev/null || true
-    systemctl try-restart vps-sub-meter-singbox.service 2>/dev/null || true
+  local domain=${1:?missing domain} force=${2:-0}
+  fix_perms_only "$domain" || return
+  [[ "$VSM_ROOT" == "/" ]] && command -v systemctl >/dev/null 2>&1 || return 0
+  [[ $(read_configured_cert_mode) != external ]] || return 0
+
+  local dest="${CERT_BASE}/${domain}" marker fingerprint loaded tmp unit load_state action failed=0
+  marker="$dest/.loaded-fingerprint"
+  fingerprint=$(sha256sum -- "$dest/fullchain.pem" "$dest/privkey.pem" | sha256sum) || return
+  loaded=$(cat -- "$marker" 2>/dev/null || true)
+  [[ $force == 1 || "$fingerprint" != "$loaded" ]] || return 0
+
+  for unit in vps-sub-meter.service vps-sub-meter-xray.service vps-sub-meter-singbox.service; do
+    if ! load_state=$(systemctl show --property=LoadState --value "$unit"); then
+      failed=1
+      continue
+    fi
+    [[ $load_state != not-found ]] || continue
+    action=try-restart
+    [[ $unit != vps-sub-meter.service ]] || action=try-reload-or-restart
+    if ! systemctl "$action" "$unit"; then
+      echo "服务 $unit 未能重载证书" >&2
+      failed=1
+    fi
+  done
+  ((failed == 0)) || return 1
+  tmp=$(mktemp "${dest}/.loaded-fingerprint.XXXXXX") || return
+  if ! printf '%s\n' "$fingerprint" >"$tmp" || ! mv -fT -- "$tmp" "$marker"; then
+    rm -f -- "$tmp"
+    return 1
   fi
 }
 
@@ -378,20 +400,22 @@ install_acme_cert() {
     --key-file "${dest}/privkey.pem" \
     --reloadcmd "/usr/local/lib/vps-sub-meter/cert.sh reload '${domain}'" >/dev/null || install_rc=$?
 
-  if ((install_rc != 0)) || ! validate_cert_pair_files "$domain" "${dest}/fullchain.pem" "${dest}/privkey.pem"; then
+  if ((install_rc == 0)); then
+    validate_cert_pair_files "$domain" "${dest}/fullchain.pem" "${dest}/privkey.pem" || install_rc=$?
+  fi
+  if ((install_rc == 0)); then
+    reconcile_acme_webroot "$domain" "webroot" && fix_perms_and_reload "$domain" || install_rc=$?
+  fi
+  if ((install_rc != 0)); then
     if ((had_bak)); then
       mv -f "${bak_dir}/fullchain.pem" "${dest}/fullchain.pem" 2>/dev/null || true
       mv -f "${bak_dir}/privkey.pem" "${dest}/privkey.pem" 2>/dev/null || true
-      fix_perms_only "$domain"
+      fix_perms_and_reload "$domain" 1 || true
     fi
-    [[ -n "$bak_dir" ]] && rm -rf "$bak_dir"
-    ((install_rc != 0)) && return "$install_rc"
-    return 1
+    [[ -z "$bak_dir" ]] || rm -rf "$bak_dir"
+    return "$install_rc"
   fi
-  [[ -n "$bak_dir" ]] && rm -rf "$bak_dir"
-
-  reconcile_acme_webroot "$domain" "webroot" || return $?
-  fix_perms_and_reload "$domain" || return $?
+  [[ -z "$bak_dir" ]] || rm -rf "$bak_dir"
 }
 
 install_certbot_deploy_hook() {
@@ -636,9 +660,13 @@ renew_domain() {
         active_pem="${CERT_BASE}/${domain}/fullchain.pem"
         if [[ -n "$acme_pem" ]] && cert_pair_identical "$active_pem" "$acme_pem"; then
           reconcile_acme_webroot "$domain" "webroot"
-          fix_perms_only "$domain"
+          if ! fix_perms_and_reload "$domain"; then
+            rm -f "$log_file"
+            write_renew_status "$domain" "failed" "$source" "$provider" "" "ACME 证书重载失败" || true
+            return 1
+          fi
           rm -f "$log_file"
-          write_renew_status "$domain" "ok" "$source" "$provider" "证书尚未到期，无需重签" "" || true
+          write_renew_status "$domain" "ok" "$source" "$provider" "证书尚未到期，已检查服务加载状态" "" || true
           return 0
         fi
       fi
@@ -679,9 +707,13 @@ renew_domain() {
       local active_pem="${CERT_BASE}/${domain}/fullchain.pem"
       if cert_pair_identical "$active_pem" "$le_pem"; then
         install_certbot_deploy_hook "$domain"
-        fix_perms_only "$domain"
+        if ! fix_perms_and_reload "$domain"; then
+          rm -f "$log_file"
+          write_renew_status "$domain" "failed" "$source" "$provider" "" "Certbot 证书重载失败" || true
+          return 1
+        fi
         rm -f "$log_file"
-        write_renew_status "$domain" "ok" "$source" "$provider" "证书有效且已同步，无需重载" "" || true
+        write_renew_status "$domain" "ok" "$source" "$provider" "证书有效且已同步" "" || true
       else
         local sync_rc=0
         sync_legacy_letsencrypt "$domain" >"$log_file" 2>&1 || sync_rc=$?
@@ -830,7 +862,7 @@ case "$CMD" in
   reload)
     domain=${1:?usage: cert.sh reload <domain>}
     validate_domain_arg "$domain"
-    fix_perms_and_reload "$domain"
+    fix_perms_and_reload "$domain" 1
     ;;
   sync)
     domain=${1:?usage: cert.sh sync <domain>}
